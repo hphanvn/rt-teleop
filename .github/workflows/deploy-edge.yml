@@ -1,0 +1,31 @@
+name: Deploy rt-teleop on Edge Host
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-rt-teleop-edge
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.repository == 'hphanvn/rt-teleop' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, rt-teleop-prod]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Sync workspace to edge app directory
+        run: |
+          mkdir -p "$HOME/apps/rt-teleop"
+          rsync -a --delete --exclude='.git' --exclude='build' ./ "$HOME/apps/rt-teleop/"
+
+      - name: Build, test, and restart teleop-robot-daemon
+        run: |
+          chmod +x "$HOME/apps/rt-teleop/deploy/deploy_edge.sh"
+          "$HOME/apps/rt-teleop/deploy/deploy_edge.sh"

@@ -1,0 +1,389 @@
+#include <time.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "daemon_config.hpp"
+#include "drivers/playground_driver/mock_arm_driver.hpp"
+#include "drivers/playground_driver/playground_arm_driver.hpp"
+#include "hal/arm_interface.hpp"
+#include "rt_control_loop.hpp"
+#include "transport/udp_socket.hpp"
+#include "wan_teleop_packet.hpp"
+
+namespace
+{
+
+std::atomic<bool> g_stop_requested{false};
+
+void on_signal(int /*sig*/)
+{
+  g_stop_requested.store(true, std::memory_order_relaxed);
+}
+
+uint64_t monotonic_now_ns() noexcept
+{
+  struct timespec ts{};
+  ::clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ULL + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+void print_usage(const char * prog)
+{
+  std::cout << "Usage: " << prog << " [options]\n"
+            << "  --driver playground|mock   Robot HAL driver (default: playground)\n"
+            << "  --rate <hz>                Control loop rate in Hz (default: 500)\n"
+            << "  --wan-cmd-port <port>      WAN command UDP listen port (default: 9100)\n"
+            << "  --wan-telemetry-port <p>   WAN telemetry UDP dest port (default: 9101)\n"
+            << "  --operator-ip <ip>         Operator workstation IP (default: 127.0.0.1)\n"
+            << "  --robot-ip <ip>            Playground bridge IP (default: 127.0.0.1)\n"
+            << "  --robot-cmd-port <port>    Playground command port (default: 9000)\n"
+            << "  --robot-state-port <port>  Playground state port (default: 9001)\n"
+            << "  --watchdog-ms <ms>         WAN link watchdog timeout (default: 250)\n"
+            << "  --rt-priority <0..90>      SCHED_FIFO priority, 0=off (default: 0)\n"
+            << "  --log-csv <path>           Write telemetry CSV log\n"
+            << "  --log-bin <path>           Write binary TelemetryRecord log\n"
+            << "  --duration <sec>           Auto-exit after N seconds (default: 0=infinite)\n"
+            << "  --chaos-delay-ms <ms>      Simulated WAN telemetry one-way delay\n"
+            << "  --chaos-jitter-ms <ms>     Simulated WAN telemetry jitter\n"
+            << "  --chaos-loss <prob>        Simulated WAN telemetry loss [0..1]\n";
+}
+
+bool parse_args(
+  int argc, char ** argv, teleop::daemon::DaemonConfig & cfg, bool & operator_ip_explicit)
+{
+  try {
+    for (int i = 1; i < argc; ++i) {
+    const std::string arg = argv[i];
+    auto need_val = [&](const char * name) -> const char * {
+      if (i + 1 >= argc) {
+        std::cerr << "Missing value for " << name << "\n";
+        return nullptr;
+      }
+      return argv[++i];
+    };
+
+    if (arg == "--help" || arg == "-h") {
+      print_usage(argv[0]);
+      std::exit(0);
+    } else if (arg == "--driver") {
+      const char * v = need_val("--driver");
+      if (!v) return false;
+      if (std::string(v) == "mock") {
+        cfg.driver = teleop::daemon::DriverType::MOCK;
+      } else if (std::string(v) == "playground") {
+        cfg.driver = teleop::daemon::DriverType::PLAYGROUND;
+      } else {
+        std::cerr << "Unknown driver: " << v << "\n";
+        return false;
+      }
+    } else if (arg == "--rate") {
+      const char * v = need_val("--rate");
+      if (!v) return false;
+      cfg.rate_hz = std::stoi(v);
+    } else if (arg == "--wan-cmd-port") {
+      const char * v = need_val("--wan-cmd-port");
+      if (!v) return false;
+      cfg.wan_cmd_port = static_cast<uint16_t>(std::stoi(v));
+    } else if (arg == "--wan-telemetry-port") {
+      const char * v = need_val("--wan-telemetry-port");
+      if (!v) return false;
+      cfg.wan_telemetry_port = static_cast<uint16_t>(std::stoi(v));
+    } else if (arg == "--operator-ip") {
+      const char * v = need_val("--operator-ip");
+      if (!v) return false;
+      cfg.operator_ip = v;
+      operator_ip_explicit = true;
+    } else if (arg == "--robot-ip") {
+      const char * v = need_val("--robot-ip");
+      if (!v) return false;
+      cfg.robot_ip = v;
+    } else if (arg == "--robot-cmd-port") {
+      const char * v = need_val("--robot-cmd-port");
+      if (!v) return false;
+      cfg.robot_cmd_port = static_cast<uint16_t>(std::stoi(v));
+    } else if (arg == "--robot-state-port") {
+      const char * v = need_val("--robot-state-port");
+      if (!v) return false;
+      cfg.robot_state_port = static_cast<uint16_t>(std::stoi(v));
+    } else if (arg == "--watchdog-ms") {
+      const char * v = need_val("--watchdog-ms");
+      if (!v) return false;
+      cfg.watchdog_ms = std::stod(v);
+    } else if (arg == "--rt-priority") {
+      const char * v = need_val("--rt-priority");
+      if (!v) return false;
+      cfg.rt_priority = std::stoi(v);
+    } else if (arg == "--log-csv") {
+      const char * v = need_val("--log-csv");
+      if (!v) return false;
+      cfg.log_csv_path = v;
+    } else if (arg == "--log-bin") {
+      const char * v = need_val("--log-bin");
+      if (!v) return false;
+      cfg.log_bin_path = v;
+    } else if (arg == "--duration") {
+      const char * v = need_val("--duration");
+      if (!v) return false;
+      cfg.duration_sec = std::stod(v);
+    } else if (arg == "--chaos-delay-ms") {
+      const char * v = need_val("--chaos-delay-ms");
+      if (!v) return false;
+      cfg.chaos_delay_ms = std::stod(v);
+    } else if (arg == "--chaos-jitter-ms") {
+      const char * v = need_val("--chaos-jitter-ms");
+      if (!v) return false;
+      cfg.chaos_jitter_ms = std::stod(v);
+    } else if (arg == "--chaos-loss") {
+      const char * v = need_val("--chaos-loss");
+      if (!v) return false;
+      cfg.chaos_loss = std::stod(v);
+    } else {
+      std::cerr << "Unknown option: " << arg << "\n";
+      return false;
+    }
+  }
+  return true;
+  } catch (const std::exception & e) {
+    std::cerr << "Invalid argument value: " << e.what() << "\n";
+    return false;
+  }
+}
+
+}  // namespace
+
+int main(int argc, char ** argv)
+{
+  std::signal(SIGINT, on_signal);
+  std::signal(SIGTERM, on_signal);
+
+  teleop::daemon::DaemonConfig cfg{};
+  bool operator_ip_explicit = false;
+  if (!parse_args(argc, argv, cfg, operator_ip_explicit)) {
+    return 1;
+  }
+
+  std::unique_ptr<teleop::hal::ArmInterface> arm;
+  if (cfg.driver == teleop::daemon::DriverType::MOCK) {
+    arm = std::make_unique<teleop::drivers::MockArmDriver>();
+  } else {
+    teleop::drivers::PlaygroundDriverConfig drv_cfg{};
+    drv_cfg.robot_ip = cfg.robot_ip;
+    drv_cfg.robot_cmd_port = cfg.robot_cmd_port;
+    drv_cfg.state_port = cfg.robot_state_port;
+    arm = std::make_unique<teleop::drivers::PlaygroundArmDriver>(drv_cfg);
+  }
+
+  if (!arm->connect()) {
+    std::cerr << "[robot_daemon] Failed to connect arm driver\n";
+    return 1;
+  }
+
+  teleop::hal::SimulatedGripper gripper{};
+
+  teleop::transport::UdpSocket wan_sock{};
+  if (!wan_sock.bind_ipv4(cfg.wan_bind_ip, cfg.wan_cmd_port)) {
+    std::cerr << "[robot_daemon] Failed to bind WAN command port " << cfg.wan_cmd_port << "\n";
+    return 1;
+  }
+
+  sockaddr_in op_telemetry_addr{};
+  if (!teleop::transport::make_ipv4_endpoint(
+        cfg.operator_ip, cfg.wan_telemetry_port, op_telemetry_addr))
+  {
+    std::cerr << "[robot_daemon] Invalid operator IP: " << cfg.operator_ip << "\n";
+    return 1;
+  }
+
+  teleop::transport::WanChaosConfig chaos_cfg{};
+  chaos_cfg.enabled =
+    (cfg.chaos_delay_ms > 0.0 || cfg.chaos_jitter_ms > 0.0 || cfg.chaos_loss > 0.0);
+  chaos_cfg.base_delay_ms = cfg.chaos_delay_ms;
+  chaos_cfg.jitter_ms = cfg.chaos_jitter_ms;
+  chaos_cfg.packet_loss_prob = cfg.chaos_loss;
+  chaos_cfg.seed = 0xCAFEBABE12345678ULL;
+  teleop::transport::WanChaosEmitter chaos_tx(chaos_cfg);
+
+  std::ofstream csv_file;
+  if (!cfg.log_csv_path.empty()) {
+    csv_file.open(cfg.log_csv_path, std::ios::out | std::ios::trunc);
+    if (!csv_file.is_open()) {
+      std::cerr << "[robot_daemon] Failed to open CSV log: " << cfg.log_csv_path << "\n";
+      return 1;
+    }
+    csv_file << "tick,robot_time_ns,echoed_operator_time_ns,last_cmd_seq,"
+             << "watchdog_state,robot_status,workspace_clamped,singularity_damped,"
+             << "loop_period_us,loop_jitter_us,exec_time_us,gripper_pos,"
+             << "ee_x,ee_y,ee_z,q0,q1,q2,q3,q4,q5\n";
+  }
+
+  std::ofstream bin_file;
+  if (!cfg.log_bin_path.empty()) {
+    bin_file.open(cfg.log_bin_path, std::ios::out | std::ios::binary | std::ios::trunc);
+    if (!bin_file.is_open()) {
+      std::cerr << "[robot_daemon] Failed to open binary log: " << cfg.log_bin_path << "\n";
+      return 1;
+    }
+  }
+
+  const uint64_t wd_ns = static_cast<uint64_t>(std::max(10.0, cfg.watchdog_ms) * 1e6);
+  teleop::daemon::RtControlLoop rt_loop(*arm, gripper, cfg.rate_hz, wd_ns, cfg.rt_priority);
+
+  std::cout << "[robot_daemon] Started (driver="
+            << (cfg.driver == teleop::daemon::DriverType::MOCK ? "mock" : "playground")
+            << ", rate=" << cfg.rate_hz << " Hz, wan_rx=" << cfg.wan_cmd_port
+            << ", wan_tx=" << cfg.operator_ip << ":" << cfg.wan_telemetry_port
+            << ", watchdog=" << cfg.watchdog_ms << " ms)\n";
+
+  std::thread rt_thread([&]() { rt_loop.run(g_stop_requested); });
+
+  const uint64_t start_ns = monotonic_now_ns();
+  const uint64_t duration_ns =
+    (cfg.duration_sec > 0.0) ? static_cast<uint64_t>(cfg.duration_sec * 1e9) : 0ULL;
+
+  uint32_t telemetry_seq = 1U;
+  uint64_t last_tx_ns = 0U;
+  constexpr uint64_t kTelemetryPeriodNs = 16'666'667ULL;  // ~60 Hz WAN telemetry TX
+  uint64_t rx_packets = 0U;
+  uint64_t rx_bad_crc = 0U;
+
+  constexpr std::size_t kMaxJitterSamples = 65536U;
+  std::vector<double> jitter_samples;
+  jitter_samples.reserve(kMaxJitterSamples);
+  std::size_t jitter_write_idx = 0U;
+  double max_jitter_us = 0.0;
+
+  while (!g_stop_requested.load(std::memory_order_relaxed)) {
+    const uint64_t now_ns = monotonic_now_ns();
+    if (duration_ns > 0U && (now_ns - start_ns) >= duration_ns) {
+      g_stop_requested.store(true, std::memory_order_relaxed);
+      break;
+    }
+
+    // 1. Drain incoming WAN command packets and push to RT SPSC ring.
+    for (int i = 0; i < 32; ++i) {
+      teleop::proto::WanCommandPacket pkt{};
+      sockaddr_in src{};
+      const ssize_t n = wan_sock.recv_from(&pkt, sizeof(pkt), &src);
+      if (n <= 0) {
+        break;
+      }
+      if (static_cast<std::size_t>(n) == sizeof(pkt) && teleop::proto::validate_packet(pkt)) {
+        if (!operator_ip_explicit) {
+          op_telemetry_addr = src;
+        }
+        teleop::daemon::StampedWanCommand stamped{};
+        stamped.pkt = pkt;
+        stamped.rx_time_ns = now_ns;
+        (void)rt_loop.cmd_ring().try_push(stamped);
+        ++rx_packets;
+      } else {
+        ++rx_bad_crc;
+      }
+    }
+
+    // 2. Drain RT telemetry ring -> CSV/binary logs + 60 Hz WAN TX.
+    teleop::daemon::TelemetryRecord rec{};
+    bool have_latest_rec = false;
+    teleop::daemon::TelemetryRecord latest_rec{};
+
+    while (rt_loop.telemetry_ring().try_pop(rec)) {
+      have_latest_rec = true;
+      latest_rec = rec;
+      const double j_us = static_cast<double>(rec.loop_jitter_us);
+      max_jitter_us = std::max(max_jitter_us, j_us);
+      if (jitter_samples.size() < kMaxJitterSamples) {
+        jitter_samples.push_back(j_us);
+      } else {
+        jitter_samples[jitter_write_idx] = j_us;
+        jitter_write_idx = (jitter_write_idx + 1U) % kMaxJitterSamples;
+      }
+
+      if (csv_file.is_open()) {
+        csv_file << rec.tick << "," << rec.robot_time_ns << ","
+                 << rec.echoed_operator_time_ns << "," << rec.last_cmd_seq << ","
+                 << static_cast<unsigned>(rec.watchdog_state) << ","
+                 << static_cast<unsigned>(rec.robot_status) << ","
+                 << static_cast<unsigned>(rec.workspace_clamped) << ","
+                 << static_cast<unsigned>(rec.singularity_damped) << ","
+                 << std::fixed << std::setprecision(2) << rec.loop_period_us << ","
+                 << rec.loop_jitter_us << "," << rec.exec_time_us << ","
+                 << std::setprecision(4) << rec.gripper_pos << ","
+                 << rec.ee_pos[0] << "," << rec.ee_pos[1] << "," << rec.ee_pos[2] << ","
+                 << rec.q[0] << "," << rec.q[1] << "," << rec.q[2] << ","
+                 << rec.q[3] << "," << rec.q[4] << "," << rec.q[5] << "\n";
+      }
+      if (bin_file.is_open()) {
+        bin_file.write(reinterpret_cast<const char *>(&rec), sizeof(rec));
+      }
+    }
+
+    if (have_latest_rec && (now_ns - last_tx_ns) >= kTelemetryPeriodNs) {
+      last_tx_ns = now_ns;
+      teleop::proto::WanTelemetryPacket tpkt{};
+      tpkt.watchdog_state = latest_rec.watchdog_state;
+      tpkt.robot_mode = latest_rec.robot_status;
+      tpkt.seq_num = telemetry_seq++;
+      tpkt.last_cmd_seq = latest_rec.last_cmd_seq;
+      tpkt.robot_time_ns = latest_rec.robot_time_ns;
+      tpkt.echoed_operator_time_ns = latest_rec.echoed_operator_time_ns;
+      for (int i = 0; i < 3; ++i) {
+        tpkt.ee_pos[i] = latest_rec.ee_pos[static_cast<std::size_t>(i)];
+      }
+      for (int i = 0; i < 4; ++i) {
+        tpkt.ee_quat[i] = latest_rec.ee_quat[static_cast<std::size_t>(i)];
+      }
+      for (int i = 0; i < 6; ++i) {
+        tpkt.joint_pos[i] = latest_rec.q[static_cast<std::size_t>(i)];
+        tpkt.joint_vel[i] = latest_rec.dq[static_cast<std::size_t>(i)];
+      }
+      tpkt.loop_period_us = latest_rec.loop_period_us;
+      tpkt.loop_jitter_us = latest_rec.loop_jitter_us;
+      tpkt.gripper_pos = latest_rec.gripper_pos;
+      tpkt.workspace_clamped = latest_rec.workspace_clamped;
+      tpkt.singularity_damped = latest_rec.singularity_damped;
+      teleop::proto::finalize_packet(tpkt);
+      (void)chaos_tx.enqueue(wan_sock, op_telemetry_addr, &tpkt, sizeof(tpkt), now_ns);
+    }
+
+    (void)chaos_tx.flush(wan_sock, now_ns);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+
+  if (rt_thread.joinable()) {
+    rt_thread.join();
+  }
+  arm->disconnect();
+
+  double p50 = 0.0, p95 = 0.0, p99 = 0.0, pmax = 0.0;
+  if (!jitter_samples.empty()) {
+    std::sort(jitter_samples.begin(), jitter_samples.end());
+    auto pct = [&](double q) {
+      return jitter_samples[static_cast<std::size_t>(q * static_cast<double>(jitter_samples.size() - 1))];
+    };
+    p50 = pct(0.50);
+    p95 = pct(0.95);
+    p99 = pct(0.99);
+    pmax = max_jitter_us;
+  }
+
+  std::cout << "[robot_daemon] Shutdown: ticks=" << rt_loop.total_ticks()
+            << ", overruns=" << rt_loop.overrun_count()
+            << ", rt_sched=" << (rt_loop.rt_sched_active() ? "SCHED_FIFO" : "SCHED_OTHER")
+            << ", wan_rx=" << rx_packets << " (bad_crc=" << rx_bad_crc << ")"
+            << ", jitter_us(p50/p95/p99/max)=" << std::fixed << std::setprecision(1)
+            << p50 << "/" << p95 << "/" << p99 << "/" << pmax << "\n";
+  return 0;
+}

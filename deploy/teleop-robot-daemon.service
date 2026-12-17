@@ -1,0 +1,18 @@
+[Unit]
+Description=teleop-core RT Robot Daemon (Playground Driver)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@APP_DIR@
+ExecStart=@APP_DIR@/build/robot_daemon --driver playground --rate 500 --rt-priority 50 --robot-ip 127.0.0.1 --robot-cmd-port 9000 --robot-state-port 9001 --wan-cmd-port 9100 --wan-telemetry-port 9101 --watchdog-ms 250
+Restart=always
+RestartSec=2
+AmbientCapabilities=CAP_SYS_NICE CAP_IPC_LOCK
+LimitRTPRIO=95
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target
