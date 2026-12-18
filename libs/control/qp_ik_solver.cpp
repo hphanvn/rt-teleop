@@ -8,15 +8,20 @@ namespace teleop::control
 namespace
 {
 
+using JointMat = Eigen::Matrix<double, hal::kMaxJoints, hal::kMaxJoints>;
+using TwistMat = Eigen::Matrix<double, 6, 6>;
+
 void compute_joint_velocity_bounds(
   const hal::JointLimits & lim,
+  std::size_t dof,
   const JointVec & q,
   const JointVec & dq_prev,
   double dt,
   JointVec & l_out,
   JointVec & u_out) noexcept
 {
-  for (int i = 0; i < 6; ++i) {
+  const int n = static_cast<int>(std::clamp<std::size_t>(dof, 1U, hal::kMaxJoints));
+  for (int i = 0; i < n; ++i) {
     const auto idx = static_cast<std::size_t>(i);
     const double dq_max = std::max(0.01, lim.dq_max[idx]);
     const double ddq_max = std::max(0.1, lim.ddq_max[idx]);
@@ -50,6 +55,10 @@ void compute_joint_velocity_bounds(
     l_out(i) = l_i;
     u_out(i) = u_i;
   }
+  for (int i = n; i < static_cast<int>(hal::kMaxJoints); ++i) {
+    l_out(i) = 0.0;
+    u_out(i) = 0.0;
+  }
 }
 
 }  // namespace
@@ -64,12 +73,13 @@ QpIkResult QpIkSolver::solve_twist(
 {
   QpIkResult res{};
   const double dt = std::max(dt_sec, 1e-4);
+  const int n = static_cast<int>(std::clamp<std::size_t>(kinematics.dof(), 1U, hal::kMaxJoints));
 
   const JacobianMat J = kinematics.geometric_jacobian(q);
 
   // Compute singular values of J from eigenvalues of J*J^T using stack-only SelfAdjointEigenSolver.
-  const JacobianMat JJT = J * J.transpose();
-  Eigen::SelfAdjointEigenSolver<JacobianMat> eig(JJT, Eigen::EigenvaluesOnly);
+  const TwistMat JJT = J * J.transpose();
+  Eigen::SelfAdjointEigenSolver<TwistMat> eig(JJT, Eigen::EigenvaluesOnly);
   const auto & evals = eig.eigenvalues();  // Sorted ascending.
   res.sigma_min = std::sqrt(std::max(0.0, evals(0)));
 
@@ -90,24 +100,27 @@ QpIkResult QpIkSolver::solve_twist(
   }
   res.damping_used = lambda;
 
-  Eigen::Matrix<double, 6, 1> w_diag;
+  TwistVec w_diag;
   w_diag << cfg_.pos_weight, cfg_.pos_weight, cfg_.pos_weight,
     cfg_.rot_weight, cfg_.rot_weight, cfg_.rot_weight;
-  const JacobianMat W2 = w_diag.cwiseProduct(w_diag).asDiagonal();
+  const TwistMat W2 = w_diag.cwiseProduct(w_diag).asDiagonal();
 
   const double reg = lambda * lambda + cfg_.posture_weight;
-  const JacobianMat H = J.transpose() * W2 * J + reg * JacobianMat::Identity();
-  const JointVec dq_posture = cfg_.posture_gain * (q_nominal - q);
+  const JointMat H = J.transpose() * W2 * J + reg * JointMat::Identity();
+  JointVec dq_posture = cfg_.posture_gain * (q_nominal - q);
+  for (int i = n; i < static_cast<int>(hal::kMaxJoints); ++i) {
+    dq_posture(i) = 0.0;
+  }
   const JointVec g = -(J.transpose() * (W2 * v_des) + cfg_.posture_weight * dq_posture);
 
   JointVec l;
   JointVec u;
-  compute_joint_velocity_bounds(kinematics.limits(), q, dq_prev, dt, l, u);
+  compute_joint_velocity_bounds(kinematics.limits(), kinematics.dof(), q, dq_prev, dt, l, u);
 
   // Unconstrained fast path via LDLT.
   JointVec dq = H.ldlt().solve(-g);
   bool feasible = true;
-  for (int i = 0; i < 6; ++i) {
+  for (int i = 0; i < n; ++i) {
     if (dq(i) < l(i) - 1e-12 || dq(i) > u(i) + 1e-12) {
       feasible = false;
       break;
@@ -115,19 +128,25 @@ QpIkResult QpIkSolver::solve_twist(
   }
 
   if (feasible) {
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < n; ++i) {
       dq(i) = std::clamp(dq(i), l(i), u(i));
+    }
+    for (int i = n; i < static_cast<int>(hal::kMaxJoints); ++i) {
+      dq(i) = 0.0;
     }
     res.qp_iters = 0;
   } else {
     res.limit_active = true;
     // Warm-start Projected Gauss-Seidel (coordinate descent) on strictly convex box QP.
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < n; ++i) {
       dq(i) = std::clamp(dq_prev(i), l(i), u(i));
+    }
+    for (int i = n; i < static_cast<int>(hal::kMaxJoints); ++i) {
+      dq(i) = 0.0;
     }
     for (int iter = 0; iter < cfg_.max_qp_iters; ++iter) {
       double max_step = 0.0;
-      for (int i = 0; i < 6; ++i) {
+      for (int i = 0; i < n; ++i) {
         const double diag = std::max(H(i, i), 1e-12);
         const double r_i = H.row(i).dot(dq) + g(i) - diag * dq(i);
         const double next_i = std::clamp(-r_i / diag, l(i), u(i));

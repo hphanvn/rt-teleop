@@ -29,14 +29,14 @@ flowchart LR
         end
     end
 
-    SM -->|"hal::ArmInterface"| DRV["PlaygroundArmDriver / MockArmDriver"]
-    DRV -->|"UDP :9000 / :9001<br/>(112 B Cmd / 168 B State)"| SIM["ROS 2 Playground<br/>(external_sdk_bridge) or Real Arm"]
-    IO -->|"WAN UDP :9101<br/>(208 B Telemetry)"| OP
+    SM -->|"hal::ArmInterface"| DRV["DriverRegistry (Mock / Vendor SDK / Optional Playground)"]
+    DRV -->|"Vendor SDK / UDP"| SIM["Physical Robot Arm or Simulator"]
+    IO -->|"WAN UDP :9101<br/>(224 B Telemetry)"| OP
 ```
 
 ```text
-[operator_client 60Hz] ==(WAN UDP :9100)==> [robot_daemon I/O] --(SPSC)--> [RT Loop 500Hz/1kHz] --(HAL)--> [Arm / Playground :9000]
-[operator_client HUD ] <==(WAN UDP :9101)== [robot_daemon I/O] <--(SPSC)-- [Watchdog->1Euro->Clutch->Guard->QPIK->Ruckig] <--(:9001)--+
+[operator_client 60Hz] ==(WAN UDP :9100)==> [robot_daemon I/O] --(SPSC)--> [RT Loop 500Hz/1kHz] --(HAL)--> [Any Robot Arm / Driver]
+[operator_client HUD ] <==(WAN UDP :9101)== [robot_daemon I/O] <--(SPSC)-- [Watchdog->1Euro->Clutch->Guard->QPIK->Ruckig] <--------+
 ```
 
 ---
@@ -45,19 +45,25 @@ flowchart LR
 
 | Path | Purpose |
 | :--- | :--- |
-| [`proto/wan_teleop_packet.hpp`](proto/wan_teleop_packet.hpp) | Packed binary WAN UDP structs (`WanCommandPacket` 96 B, `WanTelemetryPacket` 208 B) with IEEE 802.3 CRC-32 |
-| [`proto/playground_sdk_protocol.hpp`](proto/playground_sdk_protocol.hpp) | Wire contract for the ROS 2 Playground `external_sdk_bridge` (112 B cmd / 168 B state) |
-| [`docs/ROBOT_INTERFACE.md`](docs/ROBOT_INTERFACE.md) | Source-of-truth 6-DoF URDF kinematics, joint/workspace limits, and UDP contract |
+| [`proto/wan_teleop_packet.hpp`](proto/wan_teleop_packet.hpp) | Packed binary WAN UDP structs (`WanCommandPacket` 96 B, `WanTelemetryPacket` 224 B, up to 7 DoF) with IEEE 802.3 CRC-32 |
+| [`proto/playground_sdk_protocol.hpp`](proto/playground_sdk_protocol.hpp) | Optional wire contract for the ROS 2 Playground `external_sdk_bridge` (112 B cmd / 168 B state) |
+| [`docs/VENDOR_DRIVERS.md`](docs/VENDOR_DRIVERS.md) | Guide to integrating any commercial robot vendor SDK (pull-mode, callback-mode, Cartesian-only, grippers) |
+| [`docs/ROBOT_INTERFACE.md`](docs/ROBOT_INTERFACE.md) | 6-DoF Playground URDF kinematics and UDP contract |
 | [`libs/hal/arm_interface.hpp`](libs/hal/arm_interface.hpp) | Abstract `ArmInterface` and `GripperInterface` + `SimulatedGripper` |
-| [`libs/drivers/playground_driver/`](libs/drivers/playground_driver/playground_arm_driver.hpp) | `PlaygroundArmDriver` (UDP to sim) and `MockArmDriver` (in-process 6-DoF sim) |
+| [`libs/hal/robot_profile.hpp`](libs/hal/robot_profile.hpp) | Vendor-agnostic `RobotProfile`, `ArmCapabilities`, `LinkOriginSpec`, and `WorkspaceBoundsSpec` (1–7 DoF) |
+| [`libs/hal/callback_arm_bridge.hpp`](libs/hal/callback_arm_bridge.hpp) | Wait-free triple-buffer `CallbackArmBridge` for callback-owned vendor SDKs (`libfranka`, KUKA FRI, etc.) |
+| [`libs/hal/driver_registry.hpp`](libs/hal/driver_registry.hpp) | Factory `DriverRegistry` & `robot_profile_loader` (`--robot-config`, `--driver-opt`) |
+| [`libs/drivers/mock_driver/`](libs/drivers/mock_driver/mock_arm_driver.hpp) | Standalone N-DoF `MockArmDriver` (6-DoF / 7-DoF, zero playground dependencies) |
+| [`libs/drivers/playground_driver/`](libs/drivers/playground_driver/playground_arm_driver.hpp) | Optional `PlaygroundArmDriver` (`-DTELEOP_WITH_PLAYGROUND=ON/OFF`) |
+| [`configs/`](configs/generic_7dof.conf) | Sample robot configuration profiles (`generic_7dof.conf`, `playground_6dof.conf`) |
 | [`libs/transport/spsc_ring_buffer.hpp`](libs/transport/spsc_ring_buffer.hpp) | Wait-free, cache-line-aligned SPSC ring buffer |
 | [`libs/transport/udp_socket.hpp`](libs/transport/udp_socket.hpp) | Non-blocking POSIX UDP wrapper + zero-alloc `WanChaosEmitter` |
 | [`libs/retargeting/`](libs/retargeting/one_euro_filter.hpp) | `OneEuroFilter` / `OneEuroFilter3D` / `OneEuroOrientationFilter` + `RelativeClutch` |
-| [`libs/control/`](libs/control/qp_ik_solver.hpp) | Analytical 6-DoF kinematics, `QpIkSolver` (singularity-damped + pos/vel/acc box QP), `TrajectorySmoother` |
+| [`libs/control/`](libs/control/qp_ik_solver.hpp) | Analytical N-DoF (1–7) kinematics, `QpIkSolver` (singularity-damped + pos/vel/acc box QP), `TrajectorySmoother` |
 | [`libs/safety/`](libs/safety/watchdog.hpp) | Deterministic `Watchdog` state machine + `WorkspaceGuard` |
 | [`apps/robot_daemon/`](apps/robot_daemon/main.cpp) | Headless RT edge runtime (`500 Hz` / `1 kHz`, optional `SCHED_FIFO`, CSV/binary logging) |
 | [`apps/operator_client/`](apps/operator_client/main.cpp) | Remote workstation CLI/HUD (keyboard, `/dev/input/js0`, `--demo-figure8`) |
-| [`tests/`](tests/test_qp_ik_solver.cpp) | GoogleTest suite (including `EIGEN_RUNTIME_NO_MALLOC` zero-alloc enforcement) |
+| [`tests/`](tests/test_hal_conformance.cpp) | GoogleTest suite (including `EIGEN_RUNTIME_NO_MALLOC` zero-alloc enforcement & HAL conformance tests) |
 | [`tools/`](tools/analyze_telemetry.py) | `netem_chaos.sh` (`tc netem`) and `analyze_telemetry.py` (CSV/binary p50/p95/p99/max stats) |
 
 ---
@@ -74,6 +80,11 @@ cmake --build build -j
 # Run all unit tests
 ctest --test-dir build --output-on-failure
 
+# Build completely standalone without the ROS 2 Playground driver
+cmake -S . -B build-standalone -DCMAKE_BUILD_TYPE=Release -DTELEOP_WITH_PLAYGROUND=OFF
+cmake --build build-standalone -j
+ctest --test-dir build-standalone --output-on-failure
+
 # Optional: build with the built-in critically-damped smoother (no Ruckig dependency)
 cmake -S . -B build-noruckig -DCMAKE_BUILD_TYPE=Release -DTELEOP_USE_RUCKIG=OFF
 cmake --build build-noruckig -j
@@ -86,9 +97,11 @@ ctest --test-dir build-noruckig --output-on-failure
 
 ### 1. Standalone Loopback (No ROS 2 Required)
 
-Terminal 1 (`robot_daemon` with `MockArmDriver` at 1 kHz):
+Terminal 1 (`robot_daemon` with 6-DoF or 7-DoF `MockArmDriver`):
 ```bash
 ./build/robot_daemon --driver mock --rate 1000 --log-csv /tmp/teleop.csv
+# Or load a 7-DoF robot profile config:
+./build/robot_daemon --robot-config configs/generic_7dof.conf
 ```
 
 Terminal 2 (`operator_client` interactive HUD):

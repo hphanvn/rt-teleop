@@ -419,6 +419,7 @@ int main(int argc, char ** argv)
       last_hud_ns = now_ns;
       const double last_rtt = rtt_samples_ms.empty() ? 0.0 : rtt_samples_ms.back();
       std::cout << "\r[HUD] state=" << (has_telem ? watchdog_name(last_telem.watchdog_state) : "WAIT")
+                << " dof=" << (has_telem ? static_cast<unsigned>(last_telem.dof) : 0U)
                 << " clutch=" << (clutch_engaged ? "ON" : "OFF")
                 << " scale=" << std::fixed << std::setprecision(1) << motion_scale
                 << " rtt=" << std::setprecision(1) << last_rtt << "ms"

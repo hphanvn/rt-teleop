@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cmath>
 
+#include "hal/robot_profile.hpp"
+
 namespace teleop::safety
 {
 
@@ -18,6 +20,20 @@ struct WorkspaceConfig
   Eigen::Vector3d shoulder_origin{0.0, 0.0, 0.22};
   double max_linear_speed{0.50};   // m/s
   double max_angular_speed{1.50};  // rad/s
+
+  static WorkspaceConfig from_spec(const hal::WorkspaceBoundsSpec & spec) noexcept
+  {
+    WorkspaceConfig cfg{};
+    cfg.min_bound = Eigen::Vector3d(spec.min_bound[0], spec.min_bound[1], spec.min_bound[2]);
+    cfg.max_bound = Eigen::Vector3d(spec.max_bound[0], spec.max_bound[1], spec.max_bound[2]);
+    cfg.virtual_table_z = spec.virtual_table_z;
+    cfg.max_reach_radius = spec.max_reach_radius;
+    cfg.shoulder_origin = Eigen::Vector3d(
+      spec.shoulder_origin[0], spec.shoulder_origin[1], spec.shoulder_origin[2]);
+    cfg.max_linear_speed = spec.max_linear_speed;
+    cfg.max_angular_speed = spec.max_angular_speed;
+    return cfg;
+  }
 };
 
 struct GuardResult
@@ -33,8 +49,16 @@ class WorkspaceGuard
 {
 public:
   explicit WorkspaceGuard(const WorkspaceConfig & cfg = WorkspaceConfig{}) noexcept : cfg_(cfg) {}
+  explicit WorkspaceGuard(const hal::WorkspaceBoundsSpec & spec) noexcept
+  : cfg_(WorkspaceConfig::from_spec(spec))
+  {
+  }
 
   void set_config(const WorkspaceConfig & cfg) noexcept { cfg_ = cfg; }
+  void set_bounds(const hal::WorkspaceBoundsSpec & spec) noexcept
+  {
+    cfg_ = WorkspaceConfig::from_spec(spec);
+  }
   [[nodiscard]] const WorkspaceConfig & config() const noexcept { return cfg_; }
 
   [[nodiscard]] bool is_inside(const Eigen::Vector3d & pos) const noexcept

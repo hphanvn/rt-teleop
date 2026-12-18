@@ -3,27 +3,25 @@
 #include <cstdint>
 #include <string>
 
+#include "hal/driver_registry.hpp"
+
 namespace teleop::daemon
 {
 
-enum class DriverType : uint8_t
-{
-  PLAYGROUND = 0,
-  MOCK = 1,
-};
-
 struct DaemonConfig
 {
-  DriverType driver{DriverType::PLAYGROUND};
+  std::string driver_name{"mock"};
+  bool driver_explicit{false};
+  std::string robot_config_path{};
+  hal::DriverParams driver_params{};
+
   int rate_hz{500};
+  bool rate_explicit{false};
+
   std::string wan_bind_ip{"0.0.0.0"};
   uint16_t wan_cmd_port{9100U};
   std::string operator_ip{"127.0.0.1"};
   uint16_t wan_telemetry_port{9101U};
-
-  std::string robot_ip{"127.0.0.1"};
-  uint16_t robot_cmd_port{9000U};
-  uint16_t robot_state_port{9001U};
 
   double watchdog_ms{250.0};
   int rt_priority{0};  // 0 = SCHED_OTHER, 1..90 = SCHED_FIFO

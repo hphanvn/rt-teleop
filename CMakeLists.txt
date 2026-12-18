@@ -7,6 +7,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(TELEOP_USE_RUCKIG "Use Ruckig online jerk-limited trajectory generator" ON)
 option(TELEOP_BUILD_TESTS "Build GoogleTest unit tests" ON)
+option(TELEOP_WITH_PLAYGROUND "Build optional ROS 2 Playground UDP driver" ON)
 
 include(FetchContent)
 find_package(Threads REQUIRED)
@@ -64,26 +65,44 @@ target_compile_options(teleop_warnings INTERFACE
   -Wall -Wextra -Wpedantic -Wconversion -Wshadow
 )
 
-# --- Core Libraries (Pure C++20, Zero ROS 2) ---
+# --- Core Libraries (Pure C++20, Zero ROS 2, Zero Vendor Lock-in) ---
 add_library(teleop_proto INTERFACE)
 target_include_directories(teleop_proto INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/proto")
 
-add_library(teleop_hal INTERFACE)
-target_include_directories(teleop_hal INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/libs")
+add_library(teleop_hal STATIC
+  libs/hal/driver_registry.cpp
+  libs/hal/robot_profile_loader.cpp
+)
+target_include_directories(teleop_hal PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/libs")
+target_link_libraries(teleop_hal PUBLIC
+  teleop_warnings
+  Threads::Threads
+)
 
 add_library(teleop_transport INTERFACE)
 target_include_directories(teleop_transport INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/libs")
 
-add_library(teleop_playground_driver STATIC
-  libs/drivers/playground_driver/playground_arm_driver.cpp
+add_library(teleop_mock_driver STATIC
+  libs/drivers/mock_driver/mock_arm_driver.cpp
 )
-target_include_directories(teleop_playground_driver PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/libs")
-target_link_libraries(teleop_playground_driver PUBLIC
+target_include_directories(teleop_mock_driver PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/libs")
+target_link_libraries(teleop_mock_driver PUBLIC
   teleop_hal
-  teleop_proto
-  teleop_transport
   teleop_warnings
 )
+
+if(TELEOP_WITH_PLAYGROUND)
+  add_library(teleop_playground_driver STATIC
+    libs/drivers/playground_driver/playground_arm_driver.cpp
+  )
+  target_include_directories(teleop_playground_driver PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/libs")
+  target_link_libraries(teleop_playground_driver PUBLIC
+    teleop_hal
+    teleop_proto
+    teleop_transport
+    teleop_warnings
+  )
+endif()
 
 add_library(teleop_retargeting INTERFACE)
 target_include_directories(teleop_retargeting INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/libs")
@@ -96,14 +115,13 @@ target_include_directories(teleop_control PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/li
 target_link_libraries(teleop_control PUBLIC
   teleop_eigen
   teleop_hal
-  teleop_proto
   teleop_ruckig
   teleop_warnings
 )
 
 add_library(teleop_safety INTERFACE)
 target_include_directories(teleop_safety INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/libs")
-target_link_libraries(teleop_safety INTERFACE teleop_eigen)
+target_link_libraries(teleop_safety INTERFACE teleop_eigen teleop_hal)
 
 # --- Applications ---
 add_executable(robot_daemon
@@ -111,7 +129,7 @@ add_executable(robot_daemon
   apps/robot_daemon/rt_control_loop.cpp
 )
 target_link_libraries(robot_daemon PRIVATE
-  teleop_playground_driver
+  teleop_mock_driver
   teleop_retargeting
   teleop_control
   teleop_safety
@@ -120,6 +138,10 @@ target_link_libraries(robot_daemon PRIVATE
   teleop_warnings
   Threads::Threads
 )
+if(TELEOP_WITH_PLAYGROUND)
+  target_link_libraries(robot_daemon PRIVATE teleop_playground_driver)
+  target_compile_definitions(robot_daemon PRIVATE TELEOP_HAS_PLAYGROUND=1)
+endif()
 
 add_executable(operator_client
   apps/operator_client/main.cpp
@@ -148,7 +170,7 @@ if(TELEOP_BUILD_TESTS)
   function(add_teleop_test test_name src_file)
     add_executable(${test_name} ${src_file})
     target_link_libraries(${test_name} PRIVATE
-      teleop_playground_driver
+      teleop_mock_driver
       teleop_retargeting
       teleop_control
       teleop_safety
@@ -158,6 +180,10 @@ if(TELEOP_BUILD_TESTS)
       GTest::gtest_main
       Threads::Threads
     )
+    if(TELEOP_WITH_PLAYGROUND)
+      target_link_libraries(${test_name} PRIVATE teleop_playground_driver)
+      target_compile_definitions(${test_name} PRIVATE TELEOP_HAS_PLAYGROUND=1)
+    endif()
     add_test(NAME ${test_name} COMMAND ${test_name})
   endfunction()
 
@@ -167,4 +193,8 @@ if(TELEOP_BUILD_TESTS)
   add_teleop_test(test_qp_ik_solver tests/test_qp_ik_solver.cpp)
   target_compile_definitions(test_qp_ik_solver PRIVATE EIGEN_RUNTIME_NO_MALLOC)
   add_teleop_test(test_retargeting_and_smoother tests/test_retargeting_and_smoother.cpp)
+  add_teleop_test(test_hal_conformance tests/test_hal_conformance.cpp)
+  target_sources(test_hal_conformance PRIVATE apps/robot_daemon/rt_control_loop.cpp)
+  target_include_directories(test_hal_conformance PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/apps/robot_daemon")
+  target_compile_definitions(test_hal_conformance PRIVATE EIGEN_RUNTIME_NO_MALLOC)
 endif()

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
@@ -16,9 +17,13 @@
 #include <vector>
 
 #include "daemon_config.hpp"
-#include "drivers/playground_driver/mock_arm_driver.hpp"
+#include "drivers/mock_driver/mock_arm_driver.hpp"
+#ifdef TELEOP_HAS_PLAYGROUND
 #include "drivers/playground_driver/playground_arm_driver.hpp"
+#endif
 #include "hal/arm_interface.hpp"
+#include "hal/driver_registry.hpp"
+#include "hal/robot_profile_loader.hpp"
 #include "rt_control_loop.hpp"
 #include "transport/udp_socket.hpp"
 #include "wan_teleop_packet.hpp"
@@ -40,17 +45,31 @@ uint64_t monotonic_now_ns() noexcept
   return static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ULL + static_cast<uint64_t>(ts.tv_nsec);
 }
 
+void register_builtin_drivers()
+{
+  teleop::drivers::register_mock_driver();
+#ifdef TELEOP_HAS_PLAYGROUND
+  teleop::drivers::register_playground_driver();
+#endif
+}
+
 void print_usage(const char * prog)
 {
   std::cout << "Usage: " << prog << " [options]\n"
-            << "  --driver playground|mock   Robot HAL driver (default: playground)\n"
-            << "  --rate <hz>                Control loop rate in Hz (default: 500)\n"
+            << "  --driver <name>            Robot HAL driver (available:";
+  for (const auto & name : teleop::hal::DriverRegistry::instance().list_drivers()) {
+    std::cout << " " << name;
+  }
+  std::cout << "; default: mock)\n"
+            << "  --robot-config <path>      Robot profile & driver config file\n"
+            << "  --driver-opt <key=value>   Driver-specific key=value parameter (repeatable)\n"
+            << "  --rate <hz>                Control loop rate in Hz (default: driver preferred)\n"
             << "  --wan-cmd-port <port>      WAN command UDP listen port (default: 9100)\n"
             << "  --wan-telemetry-port <p>   WAN telemetry UDP dest port (default: 9101)\n"
             << "  --operator-ip <ip>         Operator workstation IP (default: 127.0.0.1)\n"
-            << "  --robot-ip <ip>            Playground bridge IP (default: 127.0.0.1)\n"
-            << "  --robot-cmd-port <port>    Playground command port (default: 9000)\n"
-            << "  --robot-state-port <port>  Playground state port (default: 9001)\n"
+            << "  --robot-ip <ip>            Driver shorthand for --driver-opt robot_ip=<ip>\n"
+            << "  --robot-cmd-port <port>    Driver shorthand for --driver-opt robot_cmd_port=<p>\n"
+            << "  --robot-state-port <port>  Driver shorthand for --driver-opt state_port=<p>\n"
             << "  --watchdog-ms <ms>         WAN link watchdog timeout (default: 250)\n"
             << "  --rt-priority <0..90>      SCHED_FIFO priority, 0=off (default: 0)\n"
             << "  --log-csv <path>           Write telemetry CSV log\n"
@@ -66,96 +85,139 @@ bool parse_args(
 {
   try {
     for (int i = 1; i < argc; ++i) {
-    const std::string arg = argv[i];
-    auto need_val = [&](const char * name) -> const char * {
-      if (i + 1 >= argc) {
-        std::cerr << "Missing value for " << name << "\n";
-        return nullptr;
-      }
-      return argv[++i];
-    };
+      const std::string arg = argv[i];
+      auto need_val = [&](const char * name) -> const char * {
+        if (i + 1 >= argc) {
+          std::cerr << "Missing value for " << name << "\n";
+          return nullptr;
+        }
+        return argv[++i];
+      };
 
-    if (arg == "--help" || arg == "-h") {
-      print_usage(argv[0]);
-      std::exit(0);
-    } else if (arg == "--driver") {
-      const char * v = need_val("--driver");
-      if (!v) return false;
-      if (std::string(v) == "mock") {
-        cfg.driver = teleop::daemon::DriverType::MOCK;
-      } else if (std::string(v) == "playground") {
-        cfg.driver = teleop::daemon::DriverType::PLAYGROUND;
+      if (arg == "--help" || arg == "-h") {
+        print_usage(argv[0]);
+        std::exit(0);
+      } else if (arg == "--driver") {
+        const char * v = need_val("--driver");
+        if (!v) return false;
+        cfg.driver_name = v;
+        cfg.driver_explicit = true;
+      } else if (arg == "--robot-config") {
+        const char * v = need_val("--robot-config");
+        if (!v) return false;
+        cfg.robot_config_path = v;
+      } else if (arg == "--driver-opt") {
+        const char * v = need_val("--driver-opt");
+        if (!v) return false;
+        const std::string kv(v);
+        const std::size_t eq = kv.find('=');
+        if (eq == std::string::npos || eq == 0U) {
+          std::cerr << "Invalid --driver-opt (expected key=value): " << kv << "\n";
+          return false;
+        }
+        cfg.driver_params[kv.substr(0U, eq)] = kv.substr(eq + 1U);
+      } else if (arg == "--rate") {
+        const char * v = need_val("--rate");
+        if (!v) return false;
+        cfg.rate_hz = std::stoi(v);
+        if (cfg.rate_hz <= 0) {
+          std::cerr << "--rate must be > 0\n";
+          return false;
+        }
+        cfg.rate_explicit = true;
+      } else if (arg == "--wan-cmd-port") {
+        const char * v = need_val("--wan-cmd-port");
+        if (!v) return false;
+        const int p = std::stoi(v);
+        if (p < 1 || p > 65535) {
+          std::cerr << "--wan-cmd-port must be in [1, 65535]\n";
+          return false;
+        }
+        cfg.wan_cmd_port = static_cast<uint16_t>(p);
+      } else if (arg == "--wan-telemetry-port") {
+        const char * v = need_val("--wan-telemetry-port");
+        if (!v) return false;
+        const int p = std::stoi(v);
+        if (p < 1 || p > 65535) {
+          std::cerr << "--wan-telemetry-port must be in [1, 65535]\n";
+          return false;
+        }
+        cfg.wan_telemetry_port = static_cast<uint16_t>(p);
+      } else if (arg == "--operator-ip") {
+        const char * v = need_val("--operator-ip");
+        if (!v) return false;
+        cfg.operator_ip = v;
+        operator_ip_explicit = true;
+      } else if (arg == "--robot-ip") {
+        const char * v = need_val("--robot-ip");
+        if (!v) return false;
+        cfg.driver_params["robot_ip"] = v;
+      } else if (arg == "--robot-cmd-port") {
+        const char * v = need_val("--robot-cmd-port");
+        if (!v) return false;
+        cfg.driver_params["robot_cmd_port"] = v;
+      } else if (arg == "--robot-state-port") {
+        const char * v = need_val("--robot-state-port");
+        if (!v) return false;
+        cfg.driver_params["state_port"] = v;
+      } else if (arg == "--watchdog-ms") {
+        const char * v = need_val("--watchdog-ms");
+        if (!v) return false;
+        cfg.watchdog_ms = std::stod(v);
+        if (!std::isfinite(cfg.watchdog_ms) || cfg.watchdog_ms <= 0.0) {
+          std::cerr << "--watchdog-ms must be finite and > 0\n";
+          return false;
+        }
+      } else if (arg == "--rt-priority") {
+        const char * v = need_val("--rt-priority");
+        if (!v) return false;
+        cfg.rt_priority = std::stoi(v);
+      } else if (arg == "--log-csv") {
+        const char * v = need_val("--log-csv");
+        if (!v) return false;
+        cfg.log_csv_path = v;
+      } else if (arg == "--log-bin") {
+        const char * v = need_val("--log-bin");
+        if (!v) return false;
+        cfg.log_bin_path = v;
+      } else if (arg == "--duration") {
+        const char * v = need_val("--duration");
+        if (!v) return false;
+        cfg.duration_sec = std::stod(v);
+        if (!std::isfinite(cfg.duration_sec) || cfg.duration_sec < 0.0) {
+          std::cerr << "--duration must be finite and >= 0\n";
+          return false;
+        }
+      } else if (arg == "--chaos-delay-ms") {
+        const char * v = need_val("--chaos-delay-ms");
+        if (!v) return false;
+        cfg.chaos_delay_ms = std::stod(v);
+        if (!std::isfinite(cfg.chaos_delay_ms) || cfg.chaos_delay_ms < 0.0) {
+          std::cerr << "--chaos-delay-ms must be finite and >= 0\n";
+          return false;
+        }
+      } else if (arg == "--chaos-jitter-ms") {
+        const char * v = need_val("--chaos-jitter-ms");
+        if (!v) return false;
+        cfg.chaos_jitter_ms = std::stod(v);
+        if (!std::isfinite(cfg.chaos_jitter_ms) || cfg.chaos_jitter_ms < 0.0) {
+          std::cerr << "--chaos-jitter-ms must be finite and >= 0\n";
+          return false;
+        }
+      } else if (arg == "--chaos-loss") {
+        const char * v = need_val("--chaos-loss");
+        if (!v) return false;
+        cfg.chaos_loss = std::stod(v);
+        if (!std::isfinite(cfg.chaos_loss) || cfg.chaos_loss < 0.0 || cfg.chaos_loss > 1.0) {
+          std::cerr << "--chaos-loss must be in [0, 1]\n";
+          return false;
+        }
       } else {
-        std::cerr << "Unknown driver: " << v << "\n";
+        std::cerr << "Unknown option: " << arg << "\n";
         return false;
       }
-    } else if (arg == "--rate") {
-      const char * v = need_val("--rate");
-      if (!v) return false;
-      cfg.rate_hz = std::stoi(v);
-    } else if (arg == "--wan-cmd-port") {
-      const char * v = need_val("--wan-cmd-port");
-      if (!v) return false;
-      cfg.wan_cmd_port = static_cast<uint16_t>(std::stoi(v));
-    } else if (arg == "--wan-telemetry-port") {
-      const char * v = need_val("--wan-telemetry-port");
-      if (!v) return false;
-      cfg.wan_telemetry_port = static_cast<uint16_t>(std::stoi(v));
-    } else if (arg == "--operator-ip") {
-      const char * v = need_val("--operator-ip");
-      if (!v) return false;
-      cfg.operator_ip = v;
-      operator_ip_explicit = true;
-    } else if (arg == "--robot-ip") {
-      const char * v = need_val("--robot-ip");
-      if (!v) return false;
-      cfg.robot_ip = v;
-    } else if (arg == "--robot-cmd-port") {
-      const char * v = need_val("--robot-cmd-port");
-      if (!v) return false;
-      cfg.robot_cmd_port = static_cast<uint16_t>(std::stoi(v));
-    } else if (arg == "--robot-state-port") {
-      const char * v = need_val("--robot-state-port");
-      if (!v) return false;
-      cfg.robot_state_port = static_cast<uint16_t>(std::stoi(v));
-    } else if (arg == "--watchdog-ms") {
-      const char * v = need_val("--watchdog-ms");
-      if (!v) return false;
-      cfg.watchdog_ms = std::stod(v);
-    } else if (arg == "--rt-priority") {
-      const char * v = need_val("--rt-priority");
-      if (!v) return false;
-      cfg.rt_priority = std::stoi(v);
-    } else if (arg == "--log-csv") {
-      const char * v = need_val("--log-csv");
-      if (!v) return false;
-      cfg.log_csv_path = v;
-    } else if (arg == "--log-bin") {
-      const char * v = need_val("--log-bin");
-      if (!v) return false;
-      cfg.log_bin_path = v;
-    } else if (arg == "--duration") {
-      const char * v = need_val("--duration");
-      if (!v) return false;
-      cfg.duration_sec = std::stod(v);
-    } else if (arg == "--chaos-delay-ms") {
-      const char * v = need_val("--chaos-delay-ms");
-      if (!v) return false;
-      cfg.chaos_delay_ms = std::stod(v);
-    } else if (arg == "--chaos-jitter-ms") {
-      const char * v = need_val("--chaos-jitter-ms");
-      if (!v) return false;
-      cfg.chaos_jitter_ms = std::stod(v);
-    } else if (arg == "--chaos-loss") {
-      const char * v = need_val("--chaos-loss");
-      if (!v) return false;
-      cfg.chaos_loss = std::stod(v);
-    } else {
-      std::cerr << "Unknown option: " << arg << "\n";
-      return false;
     }
-  }
-  return true;
+    return true;
   } catch (const std::exception & e) {
     std::cerr << "Invalid argument value: " << e.what() << "\n";
     return false;
@@ -169,29 +231,66 @@ int main(int argc, char ** argv)
   std::signal(SIGINT, on_signal);
   std::signal(SIGTERM, on_signal);
 
+  register_builtin_drivers();
+
   teleop::daemon::DaemonConfig cfg{};
   bool operator_ip_explicit = false;
   if (!parse_args(argc, argv, cfg, operator_ip_explicit)) {
     return 1;
   }
 
-  std::unique_ptr<teleop::hal::ArmInterface> arm;
-  if (cfg.driver == teleop::daemon::DriverType::MOCK) {
-    arm = std::make_unique<teleop::drivers::MockArmDriver>();
-  } else {
-    teleop::drivers::PlaygroundDriverConfig drv_cfg{};
-    drv_cfg.robot_ip = cfg.robot_ip;
-    drv_cfg.robot_cmd_port = cfg.robot_cmd_port;
-    drv_cfg.state_port = cfg.robot_state_port;
-    arm = std::make_unique<teleop::drivers::PlaygroundArmDriver>(drv_cfg);
+  teleop::hal::RobotConfigFile file_cfg{};
+  const teleop::hal::RobotProfile * profile_override = nullptr;
+  if (!cfg.robot_config_path.empty()) {
+    std::string err;
+    if (!teleop::hal::load_robot_config_file(cfg.robot_config_path, file_cfg, err)) {
+      std::cerr << "[robot_daemon] " << err << "\n";
+      return 1;
+    }
+    if (!cfg.driver_explicit && !file_cfg.driver_name.empty()) {
+      cfg.driver_name = file_cfg.driver_name;
+    }
+    // Merge file driver_params as defaults under explicit CLI --driver-opt overrides.
+    for (const auto & kv : file_cfg.driver_params) {
+      cfg.driver_params.try_emplace(kv.first, kv.second);
+    }
+    if (file_cfg.has_profile) {
+      profile_override = &file_cfg.profile;
+    }
   }
 
-  if (!arm->connect()) {
-    std::cerr << "[robot_daemon] Failed to connect arm driver\n";
+  std::unique_ptr<teleop::hal::ArmInterface> arm =
+    teleop::hal::DriverRegistry::instance().create(
+      cfg.driver_name, cfg.driver_params, profile_override);
+  if (!arm) {
+    std::cerr << "[robot_daemon] Unknown or unavailable driver '" << cfg.driver_name
+              << "'. Available:";
+    for (const auto & name : teleop::hal::DriverRegistry::instance().list_drivers()) {
+      std::cerr << " " << name;
+    }
+    std::cerr << "\n";
     return 1;
   }
 
-  teleop::hal::SimulatedGripper gripper{};
+  if (!cfg.rate_explicit && arm->capabilities().preferred_rate_hz > 0) {
+    cfg.rate_hz = arm->capabilities().preferred_rate_hz;
+  }
+
+  if (!arm->connect()) {
+    std::cerr << "[robot_daemon] Failed to connect arm driver '" << cfg.driver_name << "'\n";
+    return 1;
+  }
+
+  teleop::hal::SimulatedGripper fallback_gripper{};
+  teleop::hal::GripperInterface * active_gripper = arm->paired_gripper();
+  if (active_gripper != nullptr) {
+    if (!active_gripper->connect()) {
+      std::cerr << "[robot_daemon] Warning: paired gripper connect() failed, using simulated fallback\n";
+      active_gripper = &fallback_gripper;
+    }
+  } else {
+    active_gripper = &fallback_gripper;
+  }
 
   teleop::transport::UdpSocket wan_sock{};
   if (!wan_sock.bind_ipv4(cfg.wan_bind_ip, cfg.wan_cmd_port)) {
@@ -225,8 +324,8 @@ int main(int argc, char ** argv)
     }
     csv_file << "tick,robot_time_ns,echoed_operator_time_ns,last_cmd_seq,"
              << "watchdog_state,robot_status,workspace_clamped,singularity_damped,"
-             << "loop_period_us,loop_jitter_us,exec_time_us,gripper_pos,"
-             << "ee_x,ee_y,ee_z,q0,q1,q2,q3,q4,q5\n";
+             << "loop_period_us,loop_jitter_us,exec_time_us,gripper_pos,dof,"
+             << "ee_x,ee_y,ee_z,q0,q1,q2,q3,q4,q5,q6\n";
   }
 
   std::ofstream bin_file;
@@ -239,10 +338,11 @@ int main(int argc, char ** argv)
   }
 
   const uint64_t wd_ns = static_cast<uint64_t>(std::max(10.0, cfg.watchdog_ms) * 1e6);
-  teleop::daemon::RtControlLoop rt_loop(*arm, gripper, cfg.rate_hz, wd_ns, cfg.rt_priority);
+  teleop::daemon::RtControlLoop rt_loop(*arm, *active_gripper, cfg.rate_hz, wd_ns, cfg.rt_priority);
 
-  std::cout << "[robot_daemon] Started (driver="
-            << (cfg.driver == teleop::daemon::DriverType::MOCK ? "mock" : "playground")
+  std::cout << "[robot_daemon] Started (driver=" << cfg.driver_name
+            << ", profile=" << arm->profile().name
+            << ", dof=" << arm->dof()
             << ", rate=" << cfg.rate_hz << " Hz, wan_rx=" << cfg.wan_cmd_port
             << ", wan_tx=" << cfg.operator_ip << ":" << cfg.wan_telemetry_port
             << ", watchdog=" << cfg.watchdog_ms << " ms)\n";
@@ -321,9 +421,10 @@ int main(int argc, char ** argv)
                  << std::fixed << std::setprecision(2) << rec.loop_period_us << ","
                  << rec.loop_jitter_us << "," << rec.exec_time_us << ","
                  << std::setprecision(4) << rec.gripper_pos << ","
+                 << static_cast<unsigned>(rec.dof) << ","
                  << rec.ee_pos[0] << "," << rec.ee_pos[1] << "," << rec.ee_pos[2] << ","
                  << rec.q[0] << "," << rec.q[1] << "," << rec.q[2] << ","
-                 << rec.q[3] << "," << rec.q[4] << "," << rec.q[5] << "\n";
+                 << rec.q[3] << "," << rec.q[4] << "," << rec.q[5] << "," << rec.q[6] << "\n";
       }
       if (bin_file.is_open()) {
         bin_file.write(reinterpret_cast<const char *>(&rec), sizeof(rec));
@@ -345,15 +446,16 @@ int main(int argc, char ** argv)
       for (int i = 0; i < 4; ++i) {
         tpkt.ee_quat[i] = latest_rec.ee_quat[static_cast<std::size_t>(i)];
       }
-      for (int i = 0; i < 6; ++i) {
-        tpkt.joint_pos[i] = latest_rec.q[static_cast<std::size_t>(i)];
-        tpkt.joint_vel[i] = latest_rec.dq[static_cast<std::size_t>(i)];
+      for (std::size_t i = 0U; i < teleop::proto::kWanMaxJoints; ++i) {
+        tpkt.joint_pos[i] = latest_rec.q[i];
+        tpkt.joint_vel[i] = latest_rec.dq[i];
       }
       tpkt.loop_period_us = latest_rec.loop_period_us;
       tpkt.loop_jitter_us = latest_rec.loop_jitter_us;
       tpkt.gripper_pos = latest_rec.gripper_pos;
       tpkt.workspace_clamped = latest_rec.workspace_clamped;
       tpkt.singularity_damped = latest_rec.singularity_damped;
+      tpkt.dof = latest_rec.dof;
       teleop::proto::finalize_packet(tpkt);
       (void)chaos_tx.enqueue(wan_sock, op_telemetry_addr, &tpkt, sizeof(tpkt), now_ns);
     }
@@ -364,6 +466,9 @@ int main(int argc, char ** argv)
 
   if (rt_thread.joinable()) {
     rt_thread.join();
+  }
+  if (active_gripper != nullptr && active_gripper != &fallback_gripper) {
+    active_gripper->disconnect();
   }
   arm->disconnect();
 

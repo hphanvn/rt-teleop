@@ -8,8 +8,10 @@
 
 #include "control/kinematics.hpp"
 #include "control/smoother.hpp"
+#ifdef TELEOP_HAS_PLAYGROUND
 #include "drivers/playground_driver/playground_arm_driver.hpp"
 #include "playground_sdk_protocol.hpp"
+#endif
 #include "retargeting/one_euro_filter.hpp"
 #include "retargeting/relative_clutch.hpp"
 #include "transport/udp_socket.hpp"
@@ -48,34 +50,46 @@ TEST(RetargetingTest, RelativeClutchZeroJumpAndScaling)
   EXPECT_NEAR(target.position.y(), 0.0, 1e-9);
 }
 
-TEST(SmootherTest, TrajectorySmootherRespectsLimitsAndStops)
+TEST(SmootherTest, TrajectorySmootherRespectsLimitsAndStops6And7Dof)
 {
-  const auto kin = teleop::control::ArmKinematics::playground_six_dof();
-  teleop::control::TrajectorySmoother smoother(0.002);
-  smoother.set_limits(kin.limits());
+  for (const auto & prof : {
+      teleop::hal::make_generic_six_dof_profile(),
+      teleop::hal::make_generic_seven_dof_profile()})
+  {
+    teleop::control::TrajectorySmoother smoother(0.002);
+    smoother.set_limits(prof.limits);
 
-  std::array<double, 6> q0{0.0, 0.25, -0.35, 0.0, 0.55, 0.0};
-  std::array<double, 6> q_tgt{0.4, 0.45, -0.15, 0.2, 0.35, 0.5};
-  smoother.reset(q0);
+    std::array<double, teleop::hal::kMaxJoints> q0 = prof.ready_pose;
+    std::array<double, teleop::hal::kMaxJoints> q_tgt = prof.ready_pose;
+    q_tgt[0] += 0.4;
+    q_tgt[prof.dof - 1U] += 0.35;
+    smoother.reset(q0);
 
-  teleop::control::SmootherOutput out{};
-  for (int i = 0; i < 600; ++i) {
-    out = smoother.step_position(q_tgt);
-    for (std::size_t j = 0U; j < 6U; ++j) {
-      EXPECT_LE(std::abs(out.dq[j]), kin.limits().dq_max[j] + 1e-6);
+    teleop::control::SmootherOutput out{};
+    for (int i = 0; i < 600; ++i) {
+      out = smoother.step_position(q_tgt);
+      EXPECT_EQ(out.dof, prof.dof);
+      for (std::size_t j = 0U; j < prof.dof; ++j) {
+        EXPECT_LE(std::abs(out.dq[j]), prof.limits.dq_max[j] + 1e-6);
+      }
+      if (prof.dof < teleop::hal::kMaxJoints) {
+        EXPECT_DOUBLE_EQ(out.q[6], 0.0);
+        EXPECT_DOUBLE_EQ(out.dq[6], 0.0);
+      }
     }
-  }
-  EXPECT_NEAR(out.q[0], q_tgt[0], 0.02);
+    EXPECT_NEAR(out.q[0], q_tgt[0], 0.02);
+    EXPECT_NEAR(out.q[prof.dof - 1U], q_tgt[prof.dof - 1U], 0.02);
 
-  for (int i = 0; i < 400; ++i) {
-    out = smoother.step_stop();
-  }
-  for (std::size_t j = 0U; j < 6U; ++j) {
-    EXPECT_NEAR(out.dq[j], 0.0, 1e-2);
+    for (int i = 0; i < 400; ++i) {
+      out = smoother.step_stop();
+    }
+    for (std::size_t j = 0U; j < prof.dof; ++j) {
+      EXPECT_NEAR(out.dq[j], 0.0, 1e-2);
+    }
   }
 }
 
-TEST(ProtocolAndDriverTest, WanCrcValidationAndPlaygroundLoopback)
+TEST(ProtocolAndDriverTest, WanCrcValidation)
 {
   teleop::proto::WanCommandPacket pkt{};
   pkt.seq_num = 42U;
@@ -85,7 +99,19 @@ TEST(ProtocolAndDriverTest, WanCrcValidationAndPlaygroundLoopback)
   pkt.pos[0] = 0.26;
   EXPECT_FALSE(teleop::proto::validate_packet(pkt));
 
-  // Loopback test for PlaygroundArmDriver.
+  teleop::proto::WanTelemetryPacket tpkt{};
+  tpkt.seq_num = 7U;
+  tpkt.dof = 7U;
+  tpkt.joint_pos[6] = 0.123;
+  teleop::proto::finalize_packet(tpkt);
+  EXPECT_TRUE(teleop::proto::validate_packet(tpkt));
+  tpkt.joint_pos[6] = 0.124;
+  EXPECT_FALSE(teleop::proto::validate_packet(tpkt));
+}
+
+#ifdef TELEOP_HAS_PLAYGROUND
+TEST(ProtocolAndDriverTest, PlaygroundLoopback)
+{
   teleop::drivers::PlaygroundDriverConfig cfg{};
   cfg.robot_ip = "127.0.0.1";
   cfg.robot_cmd_port = 19000U;
@@ -148,29 +174,30 @@ TEST(ProtocolAndDriverTest, WanCrcValidationAndPlaygroundLoopback)
   EXPECT_EQ(js.status, teleop::hal::RobotStatus::ACTIVE);
   EXPECT_NEAR(js.q[0], 0.55, 1e-9);
 }
+#endif
 
 TEST(SmootherTest, CriticallyDampedSmootherDirectAndSyncState)
 {
-  const auto kin = teleop::control::ArmKinematics::playground_six_dof();
-  teleop::control::CriticallyDampedSmoother<6U> cd(0.002);
-  cd.set_limits(kin.limits());
+  const auto prof = teleop::hal::make_generic_six_dof_profile();
+  teleop::control::CriticallyDampedSmoother<teleop::hal::kMaxJoints> cd(0.002);
+  cd.set_limits(prof.limits);
 
-  std::array<double, 6> q0{0.0, 0.25, -0.35, 0.0, 0.55, 0.0};
-  std::array<double, 6> q_tgt{0.35, 0.40, -0.10, 0.15, 0.30, 0.40};
+  std::array<double, teleop::hal::kMaxJoints> q0{0.0, 0.25, -0.35, 0.0, 0.55, 0.0, 0.0};
+  std::array<double, teleop::hal::kMaxJoints> q_tgt{0.35, 0.40, -0.10, 0.15, 0.30, 0.40, 0.0};
   cd.reset(q0);
 
   teleop::control::SmootherOutput out{};
   for (int i = 0; i < 600; ++i) {
     out = cd.step_position(q_tgt);
     for (std::size_t j = 0U; j < 6U; ++j) {
-      EXPECT_LE(std::abs(out.dq[j]), kin.limits().dq_max[j] + 1e-6);
+      EXPECT_LE(std::abs(out.dq[j]), prof.limits.dq_max[j] + 1e-6);
     }
   }
   EXPECT_NEAR(out.q[0], q_tgt[0], 0.01);
 
-  std::array<double, 6> q_sync{0.1, 0.1, 0.1, 0.1, 0.1, 0.1};
-  std::array<double, 6> dq_sync{};
-  std::array<double, 6> ddq_sync{};
+  std::array<double, teleop::hal::kMaxJoints> q_sync{0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.0};
+  std::array<double, teleop::hal::kMaxJoints> dq_sync{};
+  std::array<double, teleop::hal::kMaxJoints> ddq_sync{};
   cd.sync_state(q_sync, dq_sync, ddq_sync);
   const auto after_sync = cd.step_position(q_sync);
   EXPECT_NEAR(after_sync.q[0], 0.1, 1e-6);

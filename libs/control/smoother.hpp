@@ -16,14 +16,15 @@ namespace teleop::control
 
 struct SmootherOutput
 {
-  std::array<double, 6> q{};
-  std::array<double, 6> dq{};
-  std::array<double, 6> ddq{};
+  std::size_t dof{6U};
+  std::array<double, hal::kMaxJoints> q{};
+  std::array<double, hal::kMaxJoints> dq{};
+  std::array<double, hal::kMaxJoints> ddq{};
   bool finished{false};
 };
 
 /// Zero-allocation jerk-limited critically-damped trajectory tracker (fallback & unit-tested).
-template<std::size_t DoF = 6U>
+template<std::size_t MaxDoF = hal::kMaxJoints>
 class CriticallyDampedSmoother
 {
 public:
@@ -32,32 +33,45 @@ public:
   {
   }
 
-  void set_limits(const hal::JointLimits & limits) noexcept { limits_ = limits; }
+  void set_limits(const hal::JointLimits & limits) noexcept
+  {
+    limits_ = limits;
+    active_dof_ = std::clamp<std::size_t>(limits.dof, 1U, MaxDoF);
+  }
 
-  void reset(const std::array<double, DoF> & q0) noexcept
+  void reset(const std::array<double, MaxDoF> & q0) noexcept
   {
     q_ = q0;
+    for (std::size_t i = active_dof_; i < MaxDoF; ++i) {
+      q_[i] = 0.0;
+    }
     dq_.fill(0.0);
     ddq_.fill(0.0);
   }
 
   void sync_state(
-    const std::array<double, DoF> & q,
-    const std::array<double, DoF> & dq,
-    const std::array<double, DoF> & ddq) noexcept
+    const std::array<double, MaxDoF> & q,
+    const std::array<double, MaxDoF> & dq,
+    const std::array<double, MaxDoF> & ddq) noexcept
   {
     q_ = q;
     dq_ = dq;
     ddq_ = ddq;
+    for (std::size_t i = active_dof_; i < MaxDoF; ++i) {
+      q_[i] = 0.0;
+      dq_[i] = 0.0;
+      ddq_[i] = 0.0;
+    }
   }
 
-  [[nodiscard]] SmootherOutput step_position(const std::array<double, DoF> & q_target) noexcept
+  [[nodiscard]] SmootherOutput step_position(const std::array<double, MaxDoF> & q_target) noexcept
   {
     SmootherOutput out{};
+    out.dof = active_dof_;
     const double dt = dt_sec_;
     bool all_done = true;
 
-    for (std::size_t i = 0U; i < DoF; ++i) {
+    for (std::size_t i = 0U; i < active_dof_; ++i) {
       const double target = std::clamp(q_target[i], limits_.q_min[i], limits_.q_max[i]);
       const double err = target - q_[i];
       const double a_max = std::max(0.1, limits_.ddq_max[i]);
@@ -83,7 +97,7 @@ public:
       }
     }
 
-    for (std::size_t i = 0U; i < DoF; ++i) {
+    for (std::size_t i = 0U; i < active_dof_; ++i) {
       out.q[i] = q_[i];
       out.dq[i] = dq_[i];
       out.ddq[i] = ddq_[i];
@@ -96,10 +110,11 @@ public:
   [[nodiscard]] SmootherOutput step_stop() noexcept
   {
     SmootherOutput out{};
+    out.dof = active_dof_;
     const double dt = dt_sec_;
     bool stopped = true;
 
-    for (std::size_t i = 0U; i < DoF; ++i) {
+    for (std::size_t i = 0U; i < active_dof_; ++i) {
       const double a_max = std::max(0.1, limits_.ddq_max[i]);
       const double j_max = std::max(1.0, limits_.dddq_max[i]);
       const double a_des = std::clamp(-dq_[i] / dt, -a_max, a_max);
@@ -128,14 +143,15 @@ public:
 
 private:
   double dt_sec_{0.001};
+  std::size_t active_dof_{MaxDoF};
   hal::JointLimits limits_{};
-  std::array<double, DoF> q_{};
-  std::array<double, DoF> dq_{};
-  std::array<double, DoF> ddq_{};
+  std::array<double, MaxDoF> q_{};
+  std::array<double, MaxDoF> dq_{};
+  std::array<double, MaxDoF> ddq_{};
 };
 
 /// Online jerk-limited trajectory generator (Ruckig when available, critically-damped fallback).
-/// All state is stack/member-allocated; zero heap allocations in step_position() and step_stop().
+/// Supports 1..kMaxJoints DoF with stack/member-allocated state (zero heap allocations).
 class TrajectorySmoother
 {
 public:
@@ -151,30 +167,42 @@ public:
   void set_limits(const hal::JointLimits & limits) noexcept
   {
     limits_ = limits;
-    fallback_.set_limits(limits);
+    active_dof_ = std::clamp<std::size_t>(limits.dof, 1U, hal::kMaxJoints);
+    limits_.dof = active_dof_;
+    fallback_.set_limits(limits_);
 #ifdef TELEOP_HAS_RUCKIG
-    std::array<double, 6> q_min_arr{};
-    std::array<double, 6> q_max_arr{};
-    for (std::size_t i = 0U; i < 6U; ++i) {
-      q_min_arr[i] = limits.q_min[i];
-      q_max_arr[i] = limits.q_max[i];
-      input_.max_velocity[i] = limits.dq_max[i];
-      input_.max_acceleration[i] = limits.ddq_max[i];
-      input_.max_jerk[i] = limits.dddq_max[i];
+    std::array<double, hal::kMaxJoints> q_min_arr{};
+    std::array<double, hal::kMaxJoints> q_max_arr{};
+    for (std::size_t i = 0U; i < active_dof_; ++i) {
+      q_min_arr[i] = limits_.q_min[i];
+      q_max_arr[i] = limits_.q_max[i];
+      input_.max_velocity[i] = std::max(0.05, limits_.dq_max[i]);
+      input_.max_acceleration[i] = std::max(0.1, limits_.ddq_max[i]);
+      input_.max_jerk[i] = std::max(1.0, limits_.dddq_max[i]);
+    }
+    for (std::size_t i = active_dof_; i < hal::kMaxJoints; ++i) {
+      q_min_arr[i] = -1.0;
+      q_max_arr[i] = 1.0;
+      input_.max_velocity[i] = 1.0;
+      input_.max_acceleration[i] = 10.0;
+      input_.max_jerk[i] = 40.0;
     }
     input_.min_position = q_min_arr;
     input_.max_position = q_max_arr;
 #endif
   }
 
-  void reset(const std::array<double, 6> & q0) noexcept
+  void reset(const std::array<double, hal::kMaxJoints> & q0) noexcept
   {
     fallback_.reset(q0);
 #ifdef TELEOP_HAS_RUCKIG
     input_.current_position = q0;
+    for (std::size_t i = active_dof_; i < hal::kMaxJoints; ++i) {
+      input_.current_position[i] = 0.0;
+    }
     input_.current_velocity.fill(0.0);
     input_.current_acceleration.fill(0.0);
-    input_.target_position = q0;
+    input_.target_position = input_.current_position;
     input_.target_velocity.fill(0.0);
     input_.target_acceleration.fill(0.0);
     input_.control_interface = ruckig::ControlInterface::Position;
@@ -182,23 +210,37 @@ public:
   }
 
   [[nodiscard]] SmootherOutput step_position(
-    const std::array<double, 6> & q_target,
-    const std::array<double, 6> & dq_target = {}) noexcept
+    const std::array<double, hal::kMaxJoints> & q_target,
+    const std::array<double, hal::kMaxJoints> & dq_target = {}) noexcept
   {
 #ifdef TELEOP_HAS_RUCKIG
     input_.control_interface = ruckig::ControlInterface::Position;
-    for (std::size_t i = 0U; i < 6U; ++i) {
+    for (std::size_t i = 0U; i < active_dof_; ++i) {
       input_.target_position[i] = std::clamp(q_target[i], limits_.q_min[i], limits_.q_max[i]);
       input_.target_velocity[i] = std::clamp(dq_target[i], -limits_.dq_max[i], limits_.dq_max[i]);
+      input_.target_acceleration[i] = 0.0;
+    }
+    for (std::size_t i = active_dof_; i < hal::kMaxJoints; ++i) {
+      input_.current_position[i] = 0.0;
+      input_.current_velocity[i] = 0.0;
+      input_.current_acceleration[i] = 0.0;
+      input_.target_position[i] = 0.0;
+      input_.target_velocity[i] = 0.0;
       input_.target_acceleration[i] = 0.0;
     }
     const auto res = otg_.update(input_, output_);
     if (res == ruckig::Result::Working || res == ruckig::Result::Finished) {
       output_.pass_to_input(input_);
       SmootherOutput out{};
+      out.dof = active_dof_;
       out.q = output_.new_position;
       out.dq = output_.new_velocity;
       out.ddq = output_.new_acceleration;
+      for (std::size_t i = active_dof_; i < hal::kMaxJoints; ++i) {
+        out.q[i] = 0.0;
+        out.dq[i] = 0.0;
+        out.ddq[i] = 0.0;
+      }
       out.finished = (res == ruckig::Result::Finished);
       return out;
     }
@@ -222,13 +264,24 @@ public:
     input_.control_interface = ruckig::ControlInterface::Velocity;
     input_.target_velocity.fill(0.0);
     input_.target_acceleration.fill(0.0);
+    for (std::size_t i = active_dof_; i < hal::kMaxJoints; ++i) {
+      input_.current_position[i] = 0.0;
+      input_.current_velocity[i] = 0.0;
+      input_.current_acceleration[i] = 0.0;
+    }
     const auto res = otg_.update(input_, output_);
     if (res == ruckig::Result::Working || res == ruckig::Result::Finished) {
       output_.pass_to_input(input_);
       SmootherOutput out{};
+      out.dof = active_dof_;
       out.q = output_.new_position;
       out.dq = output_.new_velocity;
       out.ddq = output_.new_acceleration;
+      for (std::size_t i = active_dof_; i < hal::kMaxJoints; ++i) {
+        out.q[i] = 0.0;
+        out.dq[i] = 0.0;
+        out.ddq[i] = 0.0;
+      }
       out.finished = (res == ruckig::Result::Finished);
       return out;
     }
@@ -255,12 +308,13 @@ public:
 
 private:
   double dt_sec_{0.001};
+  std::size_t active_dof_{6U};
   hal::JointLimits limits_{};
-  CriticallyDampedSmoother<6U> fallback_;
+  CriticallyDampedSmoother<hal::kMaxJoints> fallback_;
 #ifdef TELEOP_HAS_RUCKIG
-  ruckig::Ruckig<6> otg_;
-  ruckig::InputParameter<6> input_{};
-  ruckig::OutputParameter<6> output_{};
+  ruckig::Ruckig<hal::kMaxJoints> otg_;
+  ruckig::InputParameter<hal::kMaxJoints> input_{};
+  ruckig::OutputParameter<hal::kMaxJoints> output_{};
 #endif
 };
 

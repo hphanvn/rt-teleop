@@ -17,7 +17,7 @@ WATCHDOG_NAMES = {
 }
 
 # Matches TelemetryRecord in apps/robot_daemon/rt_control_loop.hpp (x86_64/arm64 LP64 layout).
-BIN_STRUCT = struct.Struct("<QQQIBBBBffff3d4d6d6d")
+BIN_STRUCT = struct.Struct("<QQQIBBBBffff3d4d7d7dB7x")
 
 
 def percentile(sorted_vals: List[float], q: float) -> float:

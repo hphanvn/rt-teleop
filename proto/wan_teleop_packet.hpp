@@ -9,7 +9,8 @@ namespace teleop::proto
 {
 
 inline constexpr uint32_t kWanMagic = 0x544C5031U;  // "TLP1"
-inline constexpr uint16_t kWanVersion = 1U;
+inline constexpr uint16_t kWanVersion = 2U;
+inline constexpr std::size_t kWanMaxJoints = 7U;
 
 inline constexpr uint16_t kDefaultWanCmdPort = 9100U;
 inline constexpr uint16_t kDefaultWanTelemetryPort = 9101U;
@@ -38,7 +39,7 @@ struct WanCommandPacket
   uint32_t pad;              // Explicit tail padding for 8-byte struct alignment
 };
 
-/// Robot -> Operator WAN telemetry packet (208 bytes, little-endian).
+/// Robot -> Operator WAN telemetry packet (224 bytes, little-endian).
 struct WanTelemetryPacket
 {
   uint32_t magic;
@@ -51,26 +52,27 @@ struct WanTelemetryPacket
   uint64_t echoed_operator_time_ns;
   double ee_pos[3];
   double ee_quat[4];              // [w, x, y, z]
-  double joint_pos[6];
-  double joint_vel[6];
+  double joint_pos[kWanMaxJoints];
+  double joint_vel[kWanMaxJoints];
   float loop_period_us;
   float loop_jitter_us;
   float gripper_pos;
   uint8_t workspace_clamped;
   uint8_t singularity_damped;
-  uint16_t reserved2;
-  uint32_t crc32;                 // IEEE 802.3 CRC-32 over bytes [0 .. 199]
+  uint8_t dof;                    // Active joint count [1 .. kWanMaxJoints]
+  uint8_t reserved2;
+  uint32_t crc32;                 // IEEE 802.3 CRC-32 over bytes [0 .. 215]
   uint32_t pad;                   // Explicit tail padding
 };
 
 #pragma pack(pop)
 
 static_assert(sizeof(WanCommandPacket) == 96U, "WanCommandPacket must be 96 bytes");
-static_assert(sizeof(WanTelemetryPacket) == 208U, "WanTelemetryPacket must be 208 bytes");
+static_assert(sizeof(WanTelemetryPacket) == 224U, "WanTelemetryPacket must be 224 bytes");
 static_assert(std::is_trivially_copyable_v<WanCommandPacket>, "WanCommandPacket must be POD");
 static_assert(std::is_trivially_copyable_v<WanTelemetryPacket>, "WanTelemetryPacket must be POD");
 static_assert(offsetof(WanCommandPacket, crc32) == 88U, "Unexpected WanCommandPacket CRC offset");
-static_assert(offsetof(WanTelemetryPacket, crc32) == 200U, "Unexpected WanTelemetryPacket CRC offset");
+static_assert(offsetof(WanTelemetryPacket, crc32) == 216U, "Unexpected WanTelemetryPacket CRC offset");
 
 /// Deterministic, zero-allocation IEEE 802.3 CRC-32 (polynomial 0xEDB88320).
 [[nodiscard]] inline uint32_t compute_crc32(const void * data, std::size_t len) noexcept
