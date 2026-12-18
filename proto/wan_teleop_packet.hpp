@@ -10,10 +10,13 @@ namespace teleop::proto
 
 inline constexpr uint32_t kWanMagic = 0x544C5031U;  // "TLP1"
 inline constexpr uint16_t kWanVersion = 2U;
+inline constexpr uint32_t kVizMagic = 0x56495A31U;  // "VIZ1"
+inline constexpr uint16_t kVizVersion = 1U;
 inline constexpr std::size_t kWanMaxJoints = 7U;
 
 inline constexpr uint16_t kDefaultWanCmdPort = 9100U;
 inline constexpr uint16_t kDefaultWanTelemetryPort = 9101U;
+inline constexpr uint16_t kDefaultVizPort = 9102U;
 
 inline constexpr uint16_t kFlagClutchEngaged = 1U << 0;
 inline constexpr uint16_t kFlagEstop = 1U << 1;
@@ -65,12 +68,38 @@ struct WanTelemetryPacket
   uint32_t pad;                   // Explicit tail padding
 };
 
+/// Optional local-only visualization mirror packet (208 bytes, little-endian).
+struct VizTelemetryPacket
+{
+  uint32_t magic;
+  uint16_t version;
+  uint8_t watchdog_state;
+  uint8_t workspace_clamped;
+  uint8_t clutch_engaged;
+  uint8_t singularity_damped;
+  uint16_t reserved;
+  uint32_t seq_num;
+  uint64_t robot_time_ns;
+  uint64_t echoed_operator_time_ns;
+  double ee_pos[3];
+  double ee_quat[4];
+  double desired_pos[3];
+  double desired_quat[4];
+  double ws_min[3];
+  double ws_max[3];
+  double virtual_table_z;
+  float loop_jitter_us;
+  float gripper_pos;
+};
+
 #pragma pack(pop)
 
 static_assert(sizeof(WanCommandPacket) == 96U, "WanCommandPacket must be 96 bytes");
 static_assert(sizeof(WanTelemetryPacket) == 224U, "WanTelemetryPacket must be 224 bytes");
+static_assert(sizeof(VizTelemetryPacket) == 208U, "VizTelemetryPacket must be 208 bytes");
 static_assert(std::is_trivially_copyable_v<WanCommandPacket>, "WanCommandPacket must be POD");
 static_assert(std::is_trivially_copyable_v<WanTelemetryPacket>, "WanTelemetryPacket must be POD");
+static_assert(std::is_trivially_copyable_v<VizTelemetryPacket>, "VizTelemetryPacket must be POD");
 static_assert(offsetof(WanCommandPacket, crc32) == 88U, "Unexpected WanCommandPacket CRC offset");
 static_assert(offsetof(WanTelemetryPacket, crc32) == 216U, "Unexpected WanTelemetryPacket CRC offset");
 

@@ -48,6 +48,22 @@ struct TelemetryRecord
 
 static_assert(sizeof(TelemetryRecord) == 224U, "TelemetryRecord size mismatch with analyze_telemetry.py");
 
+struct VizSnapshot
+{
+  uint64_t robot_time_ns{0U};
+  uint64_t echoed_operator_time_ns{0U};
+  std::array<double, 3> ee_pos{};
+  std::array<double, 4> ee_quat{1.0, 0.0, 0.0, 0.0};
+  std::array<double, 3> desired_pos{};
+  std::array<double, 4> desired_quat{1.0, 0.0, 0.0, 0.0};
+  float loop_jitter_us{0.0F};
+  float gripper_pos{0.0F};
+  uint8_t watchdog_state{0U};
+  uint8_t workspace_clamped{0U};
+  uint8_t clutch_engaged{0U};
+  uint8_t singularity_damped{0U};
+};
+
 /// Deterministic fixed-rate RT control loop (zero heap allocations, zero mutexes).
 /// Configures kinematics, limits, workspace bounds, and control mode from ArmInterface::profile().
 class RtControlLoop
@@ -78,6 +94,14 @@ public:
   {
     return telemetry_ring_;
   }
+  transport::SpscRingBuffer<VizSnapshot, 256U> & viz_ring() noexcept
+  {
+    return viz_ring_;
+  }
+  [[nodiscard]] const safety::WorkspaceConfig & workspace_config() const noexcept
+  {
+    return workspace_guard_.config();
+  }
 
   [[nodiscard]] bool rt_sched_active() const noexcept { return rt_sched_active_.load(); }
   [[nodiscard]] uint64_t total_ticks() const noexcept { return total_ticks_.load(); }
@@ -102,6 +126,7 @@ private:
 
   transport::SpscRingBuffer<StampedWanCommand, 256U> cmd_ring_{};
   transport::SpscRingBuffer<TelemetryRecord, 2048U> telemetry_ring_{};
+  transport::SpscRingBuffer<VizSnapshot, 256U> viz_ring_{};
 
   // Per-tick state persisted across step_once() calls.
   bool prepared_{false};

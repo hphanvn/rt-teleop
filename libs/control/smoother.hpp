@@ -106,6 +106,48 @@ public:
     return out;
   }
 
+  /// Jerk-limited velocity tracking (zero heap allocations).
+  [[nodiscard]] SmootherOutput step_velocity(const std::array<double, MaxDoF> & dq_target) noexcept
+  {
+    SmootherOutput out{};
+    out.dof = active_dof_;
+    const double dt = dt_sec_;
+    bool all_done = true;
+
+    for (std::size_t i = 0U; i < active_dof_; ++i) {
+      const double v_max = std::max(0.05, limits_.dq_max[i]);
+      const double a_max = std::max(0.1, limits_.ddq_max[i]);
+      const double j_max = std::max(1.0, limits_.dddq_max[i]);
+      const double v_des = std::clamp(dq_target[i], -v_max, v_max);
+      const double a_des = std::clamp((v_des - dq_[i]) / dt, -a_max, a_max);
+      const double j = std::clamp((a_des - ddq_[i]) / dt, -j_max, j_max);
+
+      ddq_[i] = std::clamp(ddq_[i] + j * dt, -a_max, a_max);
+      dq_[i] = std::clamp(dq_[i] + ddq_[i] * dt, -v_max, v_max);
+      const double q_next = q_[i] + dq_[i] * dt;
+      if (q_next >= limits_.q_max[i]) {
+        q_[i] = limits_.q_max[i];
+        dq_[i] = std::min(0.0, dq_[i]);
+        ddq_[i] = std::min(0.0, ddq_[i]);
+      } else if (q_next <= limits_.q_min[i]) {
+        q_[i] = limits_.q_min[i];
+        dq_[i] = std::max(0.0, dq_[i]);
+        ddq_[i] = std::max(0.0, ddq_[i]);
+      } else {
+        q_[i] = q_next;
+      }
+
+      if (std::abs(v_des - dq_[i]) > 1e-3) {
+        all_done = false;
+      }
+      out.q[i] = q_[i];
+      out.dq[i] = dq_[i];
+      out.ddq[i] = ddq_[i];
+    }
+    out.finished = all_done;
+    return out;
+  }
+
   /// Jerk-limited smooth deceleration to zero joint velocity (for FAULT_STOP).
   [[nodiscard]] SmootherOutput step_stop() noexcept
   {
@@ -250,6 +292,61 @@ public:
     (void)dq_target;
 #endif
     const auto fb_out = fallback_.step_position(q_target);
+#ifdef TELEOP_HAS_RUCKIG
+    input_.current_position = fb_out.q;
+    input_.current_velocity = fb_out.dq;
+    input_.current_acceleration = fb_out.ddq;
+#endif
+    return fb_out;
+  }
+
+  [[nodiscard]] SmootherOutput step_velocity(
+    const std::array<double, hal::kMaxJoints> & dq_target) noexcept
+  {
+#ifdef TELEOP_HAS_RUCKIG
+    input_.control_interface = ruckig::ControlInterface::Velocity;
+    for (std::size_t i = 0U; i < active_dof_; ++i) {
+      input_.target_velocity[i] = std::clamp(dq_target[i], -limits_.dq_max[i], limits_.dq_max[i]);
+      input_.target_acceleration[i] = 0.0;
+    }
+    for (std::size_t i = active_dof_; i < hal::kMaxJoints; ++i) {
+      input_.current_position[i] = 0.0;
+      input_.current_velocity[i] = 0.0;
+      input_.current_acceleration[i] = 0.0;
+      input_.target_velocity[i] = 0.0;
+      input_.target_acceleration[i] = 0.0;
+    }
+    const auto res = otg_.update(input_, output_);
+    if (res == ruckig::Result::Working || res == ruckig::Result::Finished) {
+      output_.pass_to_input(input_);
+      SmootherOutput out{};
+      out.dof = active_dof_;
+      for (std::size_t i = 0U; i < active_dof_; ++i) {
+        if (input_.current_position[i] > limits_.q_max[i]) {
+          input_.current_position[i] = limits_.q_max[i];
+          input_.current_velocity[i] = 0.0;
+          input_.current_acceleration[i] = 0.0;
+        } else if (input_.current_position[i] < limits_.q_min[i]) {
+          input_.current_position[i] = limits_.q_min[i];
+          input_.current_velocity[i] = 0.0;
+          input_.current_acceleration[i] = 0.0;
+        }
+        out.q[i] = input_.current_position[i];
+        out.dq[i] = input_.current_velocity[i];
+        out.ddq[i] = input_.current_acceleration[i];
+      }
+      for (std::size_t i = active_dof_; i < hal::kMaxJoints; ++i) {
+        out.q[i] = 0.0;
+        out.dq[i] = 0.0;
+        out.ddq[i] = 0.0;
+      }
+      out.finished = (res == ruckig::Result::Finished);
+      return out;
+    }
+    fallback_.sync_state(
+      input_.current_position, input_.current_velocity, input_.current_acceleration);
+#endif
+    const auto fb_out = fallback_.step_velocity(dq_target);
 #ifdef TELEOP_HAS_RUCKIG
     input_.current_position = fb_out.q;
     input_.current_velocity = fb_out.dq;

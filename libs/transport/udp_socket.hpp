@@ -153,6 +153,21 @@ public:
     rng_state_ = (cfg_.seed != 0U) ? cfg_.seed : 0x9E3779B97F4A7C15ULL;
   }
 
+  void set_enabled(bool enabled) noexcept { cfg_.enabled = enabled; }
+  [[nodiscard]] bool is_enabled() const noexcept { return cfg_.enabled; }
+
+  void set_manual_blackout(bool active) noexcept
+  {
+    manual_blackout_ = active;
+    if (active) {
+      for (auto & slot : slots_) {
+        slot.occupied = false;
+      }
+    }
+  }
+
+  [[nodiscard]] bool manual_blackout() const noexcept { return manual_blackout_; }
+
   [[nodiscard]] const WanChaosConfig & config() const noexcept { return cfg_; }
 
   void trigger_blackout(uint64_t now_ns, uint64_t duration_ns) noexcept
@@ -162,7 +177,7 @@ public:
 
   [[nodiscard]] bool in_blackout(uint64_t now_ns) const noexcept
   {
-    return now_ns < blackout_until_ns_;
+    return manual_blackout_ || (now_ns < blackout_until_ns_);
   }
 
   /// Enqueue a packet (or send immediately if chaos & blackout are inactive).
@@ -215,6 +230,9 @@ public:
   /// Transmit any queued packets whose scheduled delivery timestamp <= now_ns.
   std::size_t flush(const UdpSocket & sock, uint64_t now_ns) noexcept
   {
+    if (manual_blackout_) {
+      return 0U;
+    }
     std::size_t flushed = 0U;
     for (auto & slot : slots_) {
       if (slot.occupied && slot.deliver_ns <= now_ns) {
@@ -255,6 +273,7 @@ private:
   WanChaosConfig cfg_{};
   uint64_t rng_state_{0x9E3779B97F4A7C15ULL};
   uint64_t blackout_until_ns_{0U};
+  bool manual_blackout_{false};
   uint64_t sent_count_{0U};
   uint64_t dropped_count_{0U};
   std::array<Slot, kQueueCapacity> slots_{};

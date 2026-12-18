@@ -228,6 +228,7 @@ void RtControlLoop::step_once(
 
   bool workspace_clamped = false;
   bool singularity_damped = false;
+  retargeting::PoseSE3 desired_ee_pose = current_robot_pose;
 
   hal::JointCommand out_cmd{};
   out_cmd.dof = dof_;
@@ -251,6 +252,7 @@ void RtControlLoop::step_once(
       static_cast<double>(motion_scale_) * (cautious_mode_ ? 0.5 : 1.0);
     const retargeting::PoseSE3 desired_pose =
       clutch_.update(clutch_req_, filtered_op, current_robot_pose, effective_scale);
+    desired_ee_pose = desired_pose;
 
     // 5. Cartesian workspace guard + virtual tabletop clamping.
     const auto guarded = workspace_guard_.clamp_pose(
@@ -266,15 +268,12 @@ void RtControlLoop::step_once(
         guarded.position, guarded.orientation, q_nominal_, dt_sec);
       singularity_damped = ik_res.singularity_damped;
 
-      // 7. Online jerk-limited trajectory smoother.
-      std::array<double, hal::kMaxJoints> q_tgt_arr{};
+      // 7. Online jerk-limited trajectory smoother (velocity-tracked from differential IK).
       std::array<double, hal::kMaxJoints> dq_tgt_arr{};
       for (std::size_t i = 0U; i < dof_; ++i) {
-        const auto idx = static_cast<Eigen::Index>(i);
-        q_tgt_arr[i] = ik_res.q_next(idx);
-        dq_tgt_arr[i] = ik_res.dq(idx);
+        dq_tgt_arr[i] = ik_res.dq(static_cast<Eigen::Index>(i));
       }
-      const auto smooth_out = smoother_.step_position(q_tgt_arr, dq_tgt_arr);
+      const auto smooth_out = smoother_.step_velocity(dq_tgt_arr);
 
       out_cmd.mode = caps.supports_joint_position
         ? hal::ControlMode::JOINT_POSITION
@@ -374,6 +373,24 @@ void RtControlLoop::step_once(
   }
 
   (void)telemetry_ring_.try_push(rec);
+
+  VizSnapshot vsnap{};
+  vsnap.robot_time_ns = tick_start_ns;
+  vsnap.echoed_operator_time_ns = echoed_op_time_ns_;
+  vsnap.ee_pos = rec.ee_pos;
+  vsnap.ee_quat = rec.ee_quat;
+  vsnap.desired_pos = {
+    desired_ee_pose.position.x(), desired_ee_pose.position.y(), desired_ee_pose.position.z()};
+  const Eigen::Quaterniond q_des_norm = desired_ee_pose.orientation.normalized();
+  vsnap.desired_quat = {q_des_norm.w(), q_des_norm.x(), q_des_norm.y(), q_des_norm.z()};
+  vsnap.loop_jitter_us = rec.loop_jitter_us;
+  vsnap.gripper_pos = rec.gripper_pos;
+  vsnap.watchdog_state = rec.watchdog_state;
+  vsnap.workspace_clamped = rec.workspace_clamped;
+  vsnap.clutch_engaged = (wd_state == safety::WatchdogState::ACTIVE && clutch_.is_engaged()) ? 1U : 0U;
+  vsnap.singularity_damped = rec.singularity_damped;
+  (void)viz_ring_.try_push(vsnap);
+
   ++tick_;
   total_ticks_.store(tick_, std::memory_order_relaxed);
 }

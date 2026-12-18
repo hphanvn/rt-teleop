@@ -66,6 +66,7 @@ void print_usage(const char * prog)
             << "  --rate <hz>                Control loop rate in Hz (default: driver preferred)\n"
             << "  --wan-cmd-port <port>      WAN command UDP listen port (default: 9100)\n"
             << "  --wan-telemetry-port <p>   WAN telemetry UDP dest port (default: 9101)\n"
+            << "  --viz-port <port>          Local UDP viz mirror port (default: 0=off, e.g. 9102)\n"
             << "  --operator-ip <ip>         Operator workstation IP (default: 127.0.0.1)\n"
             << "  --robot-ip <ip>            Driver shorthand for --driver-opt robot_ip=<ip>\n"
             << "  --robot-cmd-port <port>    Driver shorthand for --driver-opt robot_cmd_port=<p>\n"
@@ -143,6 +144,15 @@ bool parse_args(
           return false;
         }
         cfg.wan_telemetry_port = static_cast<uint16_t>(p);
+      } else if (arg == "--viz-port") {
+        const char * v = need_val("--viz-port");
+        if (!v) return false;
+        const int p = std::stoi(v);
+        if (p < 0 || p > 65535) {
+          std::cerr << "--viz-port must be in [0, 65535]\n";
+          return false;
+        }
+        cfg.viz_port = static_cast<uint16_t>(p);
       } else if (arg == "--operator-ip") {
         const char * v = need_val("--operator-ip");
         if (!v) return false;
@@ -306,6 +316,12 @@ int main(int argc, char ** argv)
     return 1;
   }
 
+  sockaddr_in viz_addr{};
+  const bool viz_enabled = (cfg.viz_port > 0U);
+  if (viz_enabled) {
+    (void)teleop::transport::make_ipv4_endpoint("127.0.0.1", cfg.viz_port, viz_addr);
+  }
+
   teleop::transport::WanChaosConfig chaos_cfg{};
   chaos_cfg.enabled =
     (cfg.chaos_delay_ms > 0.0 || cfg.chaos_jitter_ms > 0.0 || cfg.chaos_loss > 0.0);
@@ -354,8 +370,11 @@ int main(int argc, char ** argv)
     (cfg.duration_sec > 0.0) ? static_cast<uint64_t>(cfg.duration_sec * 1e9) : 0ULL;
 
   uint32_t telemetry_seq = 1U;
+  uint32_t viz_seq = 1U;
   uint64_t last_tx_ns = 0U;
+  uint64_t last_viz_tx_ns = 0U;
   constexpr uint64_t kTelemetryPeriodNs = 16'666'667ULL;  // ~60 Hz WAN telemetry TX
+  constexpr uint64_t kVizPeriodNs = 33'333'333ULL;        // ~30 Hz local viz mirror TX
   uint64_t rx_packets = 0U;
   uint64_t rx_bad_crc = 0U;
 
@@ -433,6 +452,9 @@ int main(int argc, char ** argv)
 
     if (have_latest_rec && (now_ns - last_tx_ns) >= kTelemetryPeriodNs) {
       last_tx_ns = now_ns;
+      if (csv_file.is_open()) {
+        csv_file.flush();
+      }
       teleop::proto::WanTelemetryPacket tpkt{};
       tpkt.watchdog_state = latest_rec.watchdog_state;
       tpkt.robot_mode = latest_rec.robot_status;
@@ -460,12 +482,77 @@ int main(int argc, char ** argv)
       (void)chaos_tx.enqueue(wan_sock, op_telemetry_addr, &tpkt, sizeof(tpkt), now_ns);
     }
 
+    teleop::daemon::VizSnapshot vsnap{};
+    bool have_viz = false;
+    while (rt_loop.viz_ring().try_pop(vsnap)) {
+      have_viz = true;
+    }
+    if (viz_enabled && have_viz && (now_ns - last_viz_tx_ns) >= kVizPeriodNs) {
+      last_viz_tx_ns = now_ns;
+      const auto & ws = rt_loop.workspace_config();
+      teleop::proto::VizTelemetryPacket vpkt{};
+      vpkt.magic = teleop::proto::kVizMagic;
+      vpkt.version = teleop::proto::kVizVersion;
+      vpkt.watchdog_state = vsnap.watchdog_state;
+      vpkt.workspace_clamped = vsnap.workspace_clamped;
+      vpkt.clutch_engaged = vsnap.clutch_engaged;
+      vpkt.singularity_damped = vsnap.singularity_damped;
+      vpkt.seq_num = viz_seq++;
+      vpkt.robot_time_ns = vsnap.robot_time_ns;
+      vpkt.echoed_operator_time_ns = vsnap.echoed_operator_time_ns;
+      for (int i = 0; i < 3; ++i) {
+        vpkt.ee_pos[i] = vsnap.ee_pos[static_cast<std::size_t>(i)];
+        vpkt.desired_pos[i] = vsnap.desired_pos[static_cast<std::size_t>(i)];
+        vpkt.ws_min[i] = ws.min_bound(i);
+        vpkt.ws_max[i] = ws.max_bound(i);
+      }
+      for (int i = 0; i < 4; ++i) {
+        vpkt.ee_quat[i] = vsnap.ee_quat[static_cast<std::size_t>(i)];
+        vpkt.desired_quat[i] = vsnap.desired_quat[static_cast<std::size_t>(i)];
+      }
+      vpkt.virtual_table_z = ws.virtual_table_z;
+      vpkt.loop_jitter_us = vsnap.loop_jitter_us;
+      vpkt.gripper_pos = vsnap.gripper_pos;
+      (void)wan_sock.send_to(viz_addr, &vpkt, sizeof(vpkt));
+    }
+
     (void)chaos_tx.flush(wan_sock, now_ns);
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
 
   if (rt_thread.joinable()) {
     rt_thread.join();
+  }
+  {
+    teleop::daemon::TelemetryRecord rec{};
+    while (rt_loop.telemetry_ring().try_pop(rec)) {
+      if (csv_file.is_open()) {
+        csv_file << rec.tick << "," << rec.robot_time_ns << ","
+                 << rec.echoed_operator_time_ns << "," << rec.last_cmd_seq << ","
+                 << static_cast<unsigned>(rec.watchdog_state) << ","
+                 << static_cast<unsigned>(rec.robot_status) << ","
+                 << static_cast<unsigned>(rec.workspace_clamped) << ","
+                 << static_cast<unsigned>(rec.singularity_damped) << ","
+                 << std::fixed << std::setprecision(2) << rec.loop_period_us << ","
+                 << rec.loop_jitter_us << "," << rec.exec_time_us << ","
+                 << std::setprecision(4) << rec.gripper_pos << ","
+                 << static_cast<unsigned>(rec.dof) << ","
+                 << rec.ee_pos[0] << "," << rec.ee_pos[1] << "," << rec.ee_pos[2] << ","
+                 << rec.q[0] << "," << rec.q[1] << "," << rec.q[2] << ","
+                 << rec.q[3] << "," << rec.q[4] << "," << rec.q[5] << "," << rec.q[6] << "\n";
+      }
+      if (bin_file.is_open()) {
+        bin_file.write(reinterpret_cast<const char *>(&rec), sizeof(rec));
+      }
+    }
+    if (csv_file.is_open()) {
+      csv_file.flush();
+      csv_file.close();
+    }
+    if (bin_file.is_open()) {
+      bin_file.flush();
+      bin_file.close();
+    }
   }
   if (active_gripper != nullptr && active_gripper != &fallback_gripper) {
     active_gripper->disconnect();
